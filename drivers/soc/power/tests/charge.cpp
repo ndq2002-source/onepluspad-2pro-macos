@@ -958,13 +958,17 @@ int main() {
         s.run(60000, 1000);
         assert(s.m.supply.path == Supply::Fixed9 && !s.m.supply.pump.reserved);
     }
-    { // Local OPD2413 curve refinement: 56-75% SOC at 28.0-34.9 C starts at 3500 mA with stock 1000 mA tail.
-        assert(envelope::entry(66, 279, 4100)->ma == 3000);
-        assert(envelope::entry(66, 280, 4100)->ma == 3500);
-        assert(envelope::entry(66, 349, 4100)->ma == 3500);
+    { // From 21 to 35 C every SOC (56-100%) starts on little_cool_high_soc20 so
+      // cell voltage selects the step; below 21 C and from 35 C up the stock SOC rows stay.
+        assert(envelope::entry(66, 250, 4000)->ma == 7300);
+        assert(envelope::entry(66, 320, 4180)->ma == 6100);
         assert(envelope::entry(66, 320, 4540)->ma == 1000);
+        assert(envelope::entry(76, 320, 4180)->ma == 6100);
+        assert(envelope::entry(86, 320, 4180)->ma == 6100);
+        assert(envelope::entry(66, 200, 4000)->ma == 3000);
+        assert(envelope::entry(66, 350, 4100)->ma == 3500);
+        assert(envelope::entry(76, 350, 4100)->ma == 3000);
         assert(envelope::entry(66, 440, 4100)->ma == 1000);
-        assert(envelope::entry(76, 320, 4100)->ma == 2900);
         assert(envelope::cellCv(320) == 4550 && envelope::cellCv(440) == 4130);
     }
     { // The port as a USB source (qcom_battmgr_otg_init/otg_worker): source detection once, the boost only on the
