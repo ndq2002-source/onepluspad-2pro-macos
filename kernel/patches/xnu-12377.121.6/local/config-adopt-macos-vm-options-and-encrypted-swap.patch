@@ -36,6 +36,34 @@ options. Guard the port-added compressor_is_thrashing stub in
 vm_compressor.c with #if CONFIG_JETSAM so it compiles cleanly without
 -Wunused-variable once CONFIG_JETSAM is disabled.
 
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -8845,4 +8845,7 @@
+ }
+ 
++#endif /* CONFIG_JETSAM */
++
++/* Desktop runningboardd also queries limits when Jetsam enforcement is off. */
+ static int
+ memorystatus_cmd_convert_memlimit_mb(pid_t pid, int32_t limit, int32_t *retval)
+@@ -8876,4 +8879,5 @@
+ }
+ 
++#if CONFIG_JETSAM
+ static int
+ _memstat_rearm_proc_memlimit(proc_t proc, void* flagsptr)
+@@ -9374,8 +9378,10 @@
+ 		break;
+ 
++#endif /* CONFIG_JETSAM */
+ 	case MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB:
+ 		error = memorystatus_cmd_convert_memlimit_mb(args->pid, (int32_t) args->flags, ret);
+ 		break;
+ 
++#if CONFIG_JETSAM
+ 	case MEMORYSTATUS_CMD_REARM_MEMLIMIT:
+ 		error = memorystatus_cmd_rearm_memlimit(args->pid, args->flags, ret);
 diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
 index ac6d2de..8aaf894 100644
 --- a/config/MASTER.arm64.bcm2837
