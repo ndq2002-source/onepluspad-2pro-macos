@@ -30,7 +30,7 @@ IOReturn Sm8750BandwidthVotes::start(const Sm8750RpmhIo *drv2,const Sm8750RpmhRe
 void Sm8750BandwidthVotes::hearLocked(uint64_t now,unsigned user,Sm8750BandwidthRate rate)
 {
     heard_[user]=rate;
-    if(user==SM8750_BANDWIDTH_DISPLAY || most(rate,counted_[user])==counted_[user]) {counted_[user]=rate;rose_[user]=0;}
+    if(user==SM8750_BANDWIDTH_DISPLAY || user==SM8750_BANDWIDTH_DP || most(rate,counted_[user])==counted_[user]) {counted_[user]=rate;rose_[user]=0;}
     else if(!rose_[user])rose_[user]=now;
 }
 /* Under lock_: what counts by now against what is voted. More at once; less from when it began, by the most that counted since. */
@@ -85,7 +85,15 @@ bool Sm8750BandwidthVotes::nextLocked(uint64_t now,Sm8750BandwidthRate *send)
 {
     if(state_==Boot)return false;
     if(state_==Running)lookLocked(now);
-    *send=state_==Parked?parked_:vote_;
+    *send=vote_;
+    if(state_==Parked) {
+        // The panel may already be off while the dock still owns live DMA.
+        Sm8750BandwidthRate displays[SM8750_BANDWIDTH_USERS]={};
+        displays[SM8750_BANDWIDTH_DISPLAY]=parked_;
+        displays[SM8750_BANDWIDTH_DP]=needOf(SM8750_BANDWIDTH_DP);
+        if(displays[SM8750_BANDWIDTH_DP].average) *send=wanted(displays);
+        else *send=parked_;
+    }
     return !sent_valid_ || !(*send==report_.sent);
 }
 int Sm8750BandwidthVotes::settle()

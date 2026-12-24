@@ -169,6 +169,19 @@ def tree(root, files):
 
 
 class DataTemplate(unittest.TestCase):
+    def test_firmware_only_beta_without_stamp_preserves_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            tree(tmp / 'data', {'Library/Apple/local': 'private'})
+            tree(tmp / 'template', {'Library/Apple/upstream': 'template'})
+            (tmp / 'rootless.conf').write_text(f"\t{tmp}/template/Library/Apple\n")
+            (tmp / 'firmlinks').write_text('')
+            boot(tmp, '26C5056a')
+            self.assertEqual((tmp / 'data/Library/Apple/local').read_text(), 'private')
+            self.assertFalse((tmp / 'data/Library/Apple/upstream').exists())
+            self.assertFalse((tmp / 'stamp').exists())
+            self.assertTrue((tmp / 'applied').exists())
+
     def test_a_new_system_brings_apples_paths_and_only_adds_elsewhere(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

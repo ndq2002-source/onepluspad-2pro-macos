@@ -25,9 +25,9 @@ directory = "MacOSX26.1.sdk"
 settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
 
 [desktop_collection]
-build = "26C62"
+build = "26C5056a"
 member = "kernelcache.release.mac17j"
-sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+sha256 = "527f9048a722daf0aaee26d8a6fc11aaba53b3269a655942d59a474358e87d2c"
 
 # The released Ubuntu setup boot image (Android v2). Its Linux Image, DTB and firmware start the installer
 # environment, whose modules are built from `source` at `commit` with the configuration the Image carries; the
@@ -48,11 +48,11 @@ dtb_sha256 = "589c53702c3e15bef08a018f46ac177aa5f84331dab1a917c2d285a52f7c4668"
 __TEXT = 0x4000
 __DATA_CONST = 0xdc4000
 __LASTDATA_CONST = 0xf3c000
-__TEXT_EXEC = 0x4a1c000
+__TEXT_EXEC = 0x4a48000
 __KLD = 0x54a8000
 __LAST = 0x54b8000
-__KLDDATA = 0x58b0000
-__DATA = 0x58b8000
+__KLDDATA = 0x58a4000
+__DATA = 0x58ac000
 __BOOTDATA = 0x5a2c000
 __PRELINK_TEXT = 0x54c4000
 __PRELINK_DATA = 0x5b10000

@@ -152,6 +152,27 @@ static void sums()
     q.votes.need(9,{0,UINT32_MAX});
     CHECK(q.votes.settle()==0 && q.votes.report().sent.peak==1555*4000);
 }
+static void dock()
+{
+    Quiet q;
+    constexpr Rate external={2400000,800000};
+    q.votes.need(SM8750_BANDWIDTH_DP,external);
+    CHECK(!q.votes.settle() && q.votes.report().sent.average==Panel.average+external.average);
+    CHECK(!q.votes.park(true) && q.votes.report().sent.average==Panel.average+external.average);
+    q.votes.need(SM8750_BANDWIDTH_DISPLAY,{});
+    CHECK(!q.votes.park(false) && q.votes.report().sent.average==external.average);
+    q.votes.need(SM8750_BANDWIDTH_DP,{});
+    CHECK(!q.votes.settle() && q.votes.report().sent==Rate{});
+    CHECK(!q.votes.park(true) && q.votes.report().sent.peak==Lowest);
+    CHECK(!q.votes.unpark() && !q.votes.report().sent.average);
+    refusal=49;
+    q.votes.need(SM8750_BANDWIDTH_DP,external);
+    CHECK(q.votes.settle()==Sm8750RpmhTimeout);
+    q.votes.need(SM8750_BANDWIDTH_DP,{});
+    refusal=0;
+    pass(2*Hold);
+    CHECK(!q.votes.settle() && !q.votes.report().sent.average);
+}
 static void refused()
 {
     Quiet q;
@@ -205,7 +226,7 @@ static void together()
 
 int main()
 {
-    boot();moreOnceItLasts();bursts();riseThenDrop();sums();refused();sleep();together();
+    boot();moreOnceItLasts();bursts();riseThenDrop();sums();dock();refused();sleep();together();
     if(!failures)std::puts("bandwidth votes: ok");
     return failures!=0;
 }

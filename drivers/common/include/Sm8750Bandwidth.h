@@ -5,7 +5,7 @@
 #define SM8750_BANDWIDTH_H
 #include <stdint.h>
 
-enum { SM8750_BANDWIDTH_DISPLAY, SM8750_BANDWIDTH_CPU0, SM8750_BANDWIDTH_CPU1, SM8750_BANDWIDTH_USERS };
+enum { SM8750_BANDWIDTH_DISPLAY, SM8750_BANDWIDTH_CPU0, SM8750_BANDWIDTH_CPU1, SM8750_BANDWIDTH_DP, SM8750_BANDWIDTH_USERS };
 
 extern "C" {
 // average: kB/s over all channels together; peak: kB/s of each one. More for the display is voted at once, more for a cluster once it

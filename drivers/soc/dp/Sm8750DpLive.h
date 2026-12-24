@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <IOKit/IODeviceMemory.h>
+#include <Sm8750Bandwidth.h>
 #include "../display/Sm8750Dpu/Sm8750DpFrames.h"
 #include "../display/Sm8750Dpu/Sm8750ExternalDisplay.h"
 #include "../gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.h"
@@ -189,12 +190,19 @@ struct Bandwidth {
       return attempt.fail("mm0-range", average, peak);
     target = Sm8750BcmCommand(1, 1, average, peak > inheritedPeak ? peak : inheritedPeak);
     pending = true;
-    return set(target, &attempt) || attempt.fail("mm0-vote", target, readback, lastRc);
+    if (!set(target, &attempt)) return attempt.fail("mm0-vote", target, readback, lastRc);
+    // MM0 covers the display bus. DRAM already includes the panel. Only add the external plane.
+    sm8750_bandwidth(SM8750_BANDWIDTH_DP, uint32_t((vote.addedAverageBps + 999) / 1000), kScanoutPeakKbps);
+    const int rc = sm8750_bandwidth_settle();
+    return !rc || attempt.fail("dp-ddr", 0, 0, rc);
   }
 
   bool restore()
   {
     if (!pending) return true;
+    // release() only reaches here after the last DMA read, also on acquisition failure.
+    sm8750_bandwidth(SM8750_BANDWIDTH_DP, 0, 0);
+    if (sm8750_bandwidth_settle()) return false;
     uint32_t actual;
     if (transportFailed || !read(actual)) return false;
     if ((actual ^ saved) & 0x3fffffffu) {

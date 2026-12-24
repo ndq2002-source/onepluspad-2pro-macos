@@ -44,7 +44,8 @@ data=/System/Volumes/Data
 template=/System/Library/Templates/Data
 nl='
 '
-if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
+# The installed Beta predates this stamp. A firmware-only update has no new Data template.
+if [ "$build" != 26C5056a ] && [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
     apple= others=
     while IFS= read -r line; do
         path=${line##*"$tab"}
