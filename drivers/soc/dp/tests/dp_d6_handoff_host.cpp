@@ -1,5 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Build and run: dp-handoff in tests/host-tests.toml.
 // D6 handoff model. AUX, the work loop, scanout, and IOMFB callbacks are simulated.
 // DpHotplug supplies the EDID, link training, IRQ recovery, and timing admission.
 #include "DpHandoffModel.h"
@@ -24,7 +25,7 @@ void testDebounceAndIrqStorm()
   h.advance(Handoff::kDebounceMs - 1);
   CHECK(!h.probes && !h.irqReads && h.notices.empty());
   h.advance(1);
-  active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
   CHECK(h.probes == 1 && h.phyAttempts == 1 && h.edidReads == 8);
 
   CHECK(h.external.submit(1) && h.external.submit(2) && h.external.submit(3));
@@ -65,7 +66,7 @@ void testDebounceAndIrqStorm()
   const Flip interrupted = h.external.begin();
   for (unsigned i = 0; i < 1024; ++i) h.signal(true, true);
   h.run();
-  active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
   CHECK(h.irqReads == 4 && h.probes == 3 && h.streamStarts == 3 && h.teardowns == 2);
   CHECK(h.notices.size() == 5 && h.notices[3].generation == interrupted.generation && !h.notices[3].connected);
   CHECK((h.external.completed.back() == Completion{interrupted, false}) && !h.vblank(interrupted));
@@ -88,7 +89,7 @@ void testTrainingUnplugAndStreamRollback()
     CHECK(h.teardowns == 1 && h.notices.empty() && h.external.completed.empty());
     CHECK(h.panel.present(panelFlip));
     plug(h);
-    active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
+    active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
     unplug(h);
     parked(h);
   }
@@ -107,7 +108,7 @@ void testTrainingUnplugAndStreamRollback()
   unplug(h);
   h.failStart = false;
   plug(h);
-  active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
   unplug(h);
   parked(h);
 }
@@ -117,12 +118,12 @@ void testModeAdmission()
   Handoff h;
   h.sinkEdid = makeEdid(kUhd60, {kCta, displayId()});
   plug(h);
-  active(h, kDpHbr3Khz, 4, 3840, 2160, 594000000);
+  active(h, kDpHbr2Khz, 4, 3840, 2160, 594000000);
   CHECK(h.port.modes().count == 5); // duplicate UHD60 DTD and VIC share a timing
   unplug(h);
 
   plug(h, 4); // pin D leaves two lanes for DP
-  active(h, kDpHbr3Khz, 2, 3840, 2160, 297000000);
+  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
   CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 241500000);
   CHECK(h.port.modes().modes[1].pixelHz == 148500000 && h.port.modes().modes[2].refresh16_16 == (24u << 16));
   CHECK(h.selected == h.port.modes().modes[3] && h.selected.refresh16_16 == (30u << 16));
@@ -133,7 +134,7 @@ void testModeAdmission()
   const unsigned attempts = h.phyAttempts;
   plug(h); // four lanes routed, but the sink trains at HBR on two lanes
   active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-  CHECK(h.phyAttempts == attempts + 7 && h.port.modes().count == 1);
+  CHECK(h.phyAttempts == attempts + 5 && h.port.modes().count == 1);
   unplug(h);
 
   h.maxTrainedRate = kDpHbr2Khz;
@@ -156,6 +157,248 @@ void testModeAdmission()
   CHECK(h.notices.size() == notices && h.streamStarts == starts);
 }
 
+void testDockLaneChanges()
+{
+  Handoff h;
+  h.sinkEdid = makeEdid(kUhd60, {kCta});
+  const auto panel = h.panel.framebuffer;
+  for (uint8_t pin : {3, 4, 5, 6}) {
+    plug(h, pin);
+    const bool shared = pin == 4 || pin == 6;
+    active(h, kDpHbr2Khz, shared ? 2 : 4, 3840, 2160, shared ? 297000000 : 594000000);
+    CHECK(h.panel.framebuffer == panel);
+    unplug(h);
+    parked(h);
+  }
+}
+
+void testLiveRouteChange()
+{
+  Handoff h;
+  h.sinkEdid = makeEdid(kUhd60, {kCta});
+  plug(h);
+  active(h, kDpHbr2Khz, 4, 3840, 2160, 594000000);
+  CHECK(h.external.submit(1));
+  const Flip old = h.external.begin();
+  h.signal(true, true);
+  h.signal(true, false, 4);
+  CHECK(!h.vblank(old));
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
+  CHECK(!h.irqReads && h.teardowns == 1 && h.probes == 2);
+  unplug(h);
+  parked(h);
+}
+
+void testDockRouteIdentity()
+{
+  Handoff h;
+  const auto panel = h.panel.framebuffer;
+  CHECK(h.panel.submit(1));
+  const Flip panelFlip = h.panel.begin();
+  plug(h, 4);
+  CHECK(h.external.submit(1));
+  const Flip old = h.external.begin();
+  h.signal(true, true, 4);
+  h.signal(true, false, 4, 1, kMuxUsb3Dp);
+  CHECK(!h.vblank(old));
+  h.advance(Handoff::kDebounceMs - 1);
+  parked(h);
+  h.signal(true, true, 4, 1, kMuxUsb3Dp); // repeat must not restart debounce
+  h.advance(1);
+  active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+  CHECK(h.probes == 2 && h.teardowns == 1 && !h.irqReads && h.registration != old.generation);
+  h.signal(true, false, 4, 1, kMuxUsb3Dp);
+  h.advance(Handoff::kDebounceMs);
+  CHECK(h.probes == 2 && h.teardowns == 1);
+
+  CHECK(h.external.submit(2));
+  const Flip stale = h.external.begin();
+  h.signal(true, true, 4, 1, kMuxUsb3);
+  h.signal(true, false, 4, 1, kMuxUsb3Dp);
+  CHECK(!h.vblank(stale));
+  h.run();
+  parked(h);
+  h.signal(true, false, 4, 1, kMuxUsb3); // cancel the pending replug
+  h.advance(Handoff::kDebounceMs);
+  parked(h);
+  CHECK(h.probes == 2 && !h.irqReads);
+  h.signal(true, false, 4, 1, kMuxUsb3Dp);
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+
+  h.signal(true, false, 4, 2, kMuxUsb3Dp); // unknown orientation
+  h.advance(Handoff::kDebounceMs);
+  parked(h);
+  h.power(Handoff::Sleep::System, true);
+  h.power(Handoff::Sleep::System, false);
+  h.advance(Handoff::kDebounceMs);
+  parked(h);
+  CHECK(h.probes == 3 && h.teardowns == 3);
+  plug(h, 4);
+  active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+  CHECK(h.probes == 4 && h.panel.framebuffer == panel && h.panel.present(panelFlip));
+  unplug(h);
+  parked(h);
+}
+
+void testUsb3LaneRelease()
+{
+  for (uint8_t orientation : {0, 1}) {
+    Handoff h;
+    CHECK(!h.usb3LanesCompatible());
+    // An explicit USB-only notification has no DP SVID or HPD.
+    std::array<uint8_t, kNotifyBytes> usb{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16};
+    usb[13] = orientation;
+    usb[14] = kMuxUsb3;
+
+    h.maxTrainedLanes = 2;
+    h.signal(true, false, 3, orientation, kMuxDp4);
+    h.advance(Handoff::kDebounceMs);
+    active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+    CHECK(!h.usb3LanesCompatible()); // trained down, still routed on four
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(!h.usb3LanesCompatible() && !h.teardowns);
+    h.run();
+    parked(h);
+    CHECK(h.usb3LanesCompatible() && h.teardowns == 1);
+
+    h.signal(true, false, 4, orientation, kMuxUsb3Dp);
+    h.advance(Handoff::kDebounceMs);
+    active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+    CHECK(h.usb3LanesCompatible());
+    h.signal(true, false, 6, orientation, kMuxUsb3Dp);
+    CHECK(h.usb3LanesCompatible()); // D and F share the same USB lanes
+    h.signal(true, false, 6, orientation ^ 1, kMuxUsb3Dp);
+    CHECK(!h.usb3LanesCompatible());
+    h.signal(true, false, 4, orientation, kMuxUsb3); // contradictory DP notification
+    CHECK(!h.usb3LanesCompatible());
+    usb[12] = 1;
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(!h.usb3LanesCompatible()); // another port cannot free this one
+    usb[12] = 0;
+    h.notify(decodePortEvent(usb.data(), usb.size() - 1)); // truncated event must not replace it
+    CHECK(!h.usb3LanesCompatible());
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(h.usb3LanesCompatible()); // same orientation keeps USB lanes
+    usb[13] ^= 1;
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(!h.usb3LanesCompatible() && h.teardowns == 1);
+    h.run();
+    parked(h);
+    CHECK(h.usb3LanesCompatible() && h.teardowns == 2);
+    h.power(Handoff::Sleep::System, true);
+    CHECK(!h.usb3LanesCompatible());
+    h.power(Handoff::Sleep::System, false);
+    CHECK(h.usb3LanesCompatible());
+    usb[13] = 2;
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(!h.usb3LanesCompatible());
+    usb[13] = orientation;
+    usb[14] = kMuxTunnel;
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(!h.usb3LanesCompatible());
+    usb[14] = kMuxNone;
+    h.notify(decodePortEvent(usb.data(), usb.size()));
+    CHECK(!h.usb3LanesCompatible());
+  }
+}
+
+void testUsbHostRestart()
+{
+  using Step = Handoff::UsbStep;
+  using Sleep = Handoff::Sleep;
+  Handoff h;
+  plug(h, 3);
+  CHECK(!h.usb3Ready() && h.hostBound);
+  CHECK((h.usbSteps == std::vector{Step::Stop, Step::Configure, Step::Register}));
+  h.usbSteps.clear();
+
+  h.bindSucceeds = false;
+  h.signal(true, false, 4);
+  CHECK(h.usbSteps.empty() && !h.usb3Ready());
+  h.run(); // old DP release consumes the notification before the next probe
+  parked(h);
+  CHECK(h.probes == 1 && h.teardowns == 1 && h.usb3LanesCompatible());
+  CHECK(!h.hostBound && !h.usb3Ready());
+  CHECK((h.usbSteps == std::vector{Step::Stop, Step::Configure, Step::Register, Step::Remove}));
+  h.usbSteps.clear();
+  h.run();
+  CHECK(h.usbSteps.empty());
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+  CHECK(h.probes == 2 && !h.usb3Ready());
+  CHECK((h.usbSteps == std::vector{Step::Register, Step::Remove}));
+  h.usbSteps.clear();
+
+  h.bindSucceeds = true;
+  h.run();
+  CHECK(!h.usb3Ready() && h.usbSteps.empty());
+  h.power(Sleep::Display, true); // release alone can finish pending USB recovery
+  parked(h);
+  CHECK(h.usb3Ready() && (h.usbSteps == std::vector{Step::Register}));
+  h.usbSteps.clear();
+  h.power(Sleep::Display, false);
+  h.advance(Handoff::kDebounceMs);
+  const auto generation = h.registration;
+  h.signal(true, true, 4);
+  h.run();
+  CHECK(generation && h.registration == generation && h.irqReads == 1 && h.usbSteps.empty());
+
+  h.signal(true, false, 3);
+  h.power(Sleep::System, true);
+  h.signal(true, false, 4, 1, kMuxUsb3Dp);
+  h.advance(Handoff::kDebounceMs);
+  parked(h);
+  CHECK(h.usbSteps.empty() && !h.usb3Ready());
+  h.power(Sleep::System, false);
+  h.run(); // deferred work after system PM allows probing
+  CHECK(h.usb3Ready() && h.probes == 3);
+  CHECK((h.usbSteps == std::vector{Step::Stop, Step::Configure, Step::Register}));
+  h.usbSteps.clear();
+  h.advance(Handoff::kDebounceMs);
+  active(h, kDpHbr2Khz, 2, 1920, 1080, 148500000);
+  CHECK(h.usbSteps.empty() && h.registration != generation);
+
+  std::array<uint8_t, kNotifyBytes> usb{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16};
+  usb[13] = 1;
+  usb[14] = kMuxUsb3;
+  h.notify(decodePortEvent(usb.data(), usb.size()));
+  CHECK(h.usb3LanesCompatible() && !h.usb3Ready() && h.usbSteps.empty());
+  h.run();
+  CHECK(h.usb3Ready() && (h.usbSteps == std::vector{Step::Stop, Step::Configure, Step::Register}));
+  parked(h);
+}
+
+void testUsbDetachBaseline()
+{
+  using Step = Handoff::UsbStep;
+  Handoff h;
+  h.signal(true, false, 4, 1, kMuxUsb3Dp);
+  h.advance(Handoff::kDebounceMs);
+  CHECK(h.usb3Ready());
+  h.usbSteps.clear();
+
+  std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16};
+  wire[13] = 2; // no orientation
+  wire[14] = kMuxNone;
+  h.notify(decodePortEvent(wire.data(), wire.size()));
+  h.run();
+  parked(h);
+  CHECK(!h.usb3Ready());
+  CHECK((h.usbSteps == std::vector{Step::Stop, Step::Configure, Step::Register}));
+  h.usbSteps.clear();
+
+  wire[13] = 1;
+  for (uint8_t mux : {kMuxUsb3, kMuxTunnel, kMuxUsb3}) {
+    wire[14] = mux;
+    h.notify(decodePortEvent(wire.data(), wire.size()));
+    h.run();
+    CHECK(h.usb3Ready() == (mux == kMuxUsb3));
+    CHECK(h.usbSteps.empty());
+  }
+}
+
 void testSleepAndWake()
 {
   using Sleep = Handoff::Sleep;
@@ -164,7 +407,7 @@ void testSleepAndWake()
   for (Sleep domain : {Sleep::Display, Sleep::System}) {
     h.sinkEdid = makeEdid(kHd60, {kCta});
     plug(h);
-    active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000); // admitted base DTD stays preferred over UHD
+    active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000); // admitted base DTD stays preferred over UHD
     CHECK(h.panel.submit(1) && h.external.submit(1) && h.external.submit(2));
     const Flip panelFlip = h.panel.begin();
     const Flip stale = h.external.begin();
@@ -195,7 +438,7 @@ void testSleepAndWake()
     h.advance(Handoff::kDebounceMs - 1);
     CHECK(h.probes == probes && h.edidReads == reads && h.notices.size() == notices);
     h.advance(1);
-    active(h, kDpHbr3Khz, 2, 2560, 1440, 241500000);
+    active(h, kDpHbr2Khz, 2, 2560, 1440, 241500000);
     CHECK(h.probes == probes + 1 && h.edidReads == reads + 16 && !h.irqReads);
     CHECK(h.external.submit(stale.swap));
     const Flip fresh = h.external.begin();
@@ -232,6 +475,12 @@ int main()
   testDebounceAndIrqStorm();
   testTrainingUnplugAndStreamRollback();
   testModeAdmission();
+  testDockLaneChanges();
+  testLiveRouteChange();
+  testDockRouteIdentity();
+  testUsb3LaneRelease();
+  testUsbHostRestart();
+  testUsbDetachBaseline();
   testSleepAndWake();
   std::puts("Sm8750Dp D6 handoff host tests: passed");
 }

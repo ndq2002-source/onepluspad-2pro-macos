@@ -41,6 +41,7 @@ struct NativeRouter {
 
 constexpr unsigned kNativeMaxReports = 2, kNativeMaxNotes = 3 * kScreenSlots;
 struct NativeOut {
+  bool boost = false;
   unsigned count = 0;
   uint8_t report[kNativeMaxReports][kScreenReportBytes];
   unsigned noteCount = 0;
@@ -129,6 +130,7 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
   };
   ScreenSlot out[kScreenSlots] = {};
   bool send = false;
+  bool changedContacts = false;
   for (unsigned s = 0; s < kScreenSlots; ++s) {
     NativeSlotRec &k = r.slot[s];
     if (k.state != NativeSlotState::touching) continue;
@@ -137,12 +139,15 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
       if (!c[i].palm && c[i].id == k.track) found = &c[i];
     send = true;
     if (found) {
+      const uint16_t oldX = k.x, oldY = k.y;
       pos(*found, k.x, k.y);
+      if (k.x != oldX || k.y != oldY) o.boost = true;
       out[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid), uint8_t(s + 1), k.x, k.y};
     } else {
       out[s] = ScreenSlot{uint8_t(kSlotValid), uint8_t(s + 1), k.x, k.y};
       k.state = NativeSlotState::lifting;
       ++r.ups;
+      changedContacts = true;
       detail::nativeNote(o, NativeNoteKind::up, s, k);
     }
   }
@@ -165,11 +170,15 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
     out[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid), uint8_t(s + 1), k.x, k.y};
     send = true;
     ++r.downs;
+    changedContacts = true;
     detail::nativeNote(o, NativeNoteKind::down, s, k);
   }
   unsigned touching = 0;
   for (const NativeSlotRec &k : r.slot) touching += k.state == NativeSlotState::touching;
   if (touching > r.maxFingers) r.maxFingers = touching;
+  // Keep every HID report, but renew performance hints only for motion
+  // or a contact transition with fingers still on the panel.
+  if (touching && changedContacts) o.boost = true;
   if (send) detail::nativeEmit(r, o, out);
 }
 

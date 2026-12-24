@@ -424,8 +424,9 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "dp-edid-aux-stress"
 paths = ["drivers/soc/dp/"]
 run = '''
+python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml "$OUT/ErhaiDpuBoard.h"
 python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
-c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -I"$OUT" drivers/soc/dp/tests/dp_edid_aux_stress_host.cpp -o "$OUT/t"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -Idrivers/soc/display/Sm8750Dpu -I"$OUT" drivers/soc/dp/tests/dp_edid_aux_stress_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1991,3 +1992,57 @@ paths = [
   "tests/adt/test_cpu_topology.py",
 ]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
+
+[[test]]
+name = "pump-sbu-worker"
+paths = ["drivers/soc/power/pump/", "drivers/soc/dp/"]
+run = "python3 drivers/soc/power/pump/tests/sbu_worker.py"
+
+[[test]]
+name = "usb-pm-loan"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "python3 drivers/soc/usb/Sm8750Dwc3/tests/usb_pm_loan.py"
+
+[[test]]
+name = "usb-dp-combo"
+paths = ["drivers/soc/dp/", "drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/include \
+  -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu \
+  drivers/soc/usb/host/tests/usb_dp_combo.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "erhai-pointer"
+paths = ["userland/pointer/", "drivers/board/erhai/touch/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" userland/pointer/tests/gesture.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "erhai-remote-wheel"
+paths = ["userland/pointer/", "drivers/board/erhai/touch/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -I"$OUT" drivers/board/erhai/touch/tests/remote-wheel.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "dp-scanout"
+paths = ["drivers/soc/dp/", "drivers/soc/display/Sm8750Dpu/", "drivers/soc/display/dpu/board-header.py", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml "$OUT/ErhaiDpuBoard.h"
+python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
+dpu=drivers/soc/display/Sm8750Dpu
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -I"$dpu" -I"$OUT" "$dpu/Sm8750DpScanout.cpp" "$dpu/tests/dpu_dp_scanout_host.cpp" -o "$OUT/scanout"
+"$OUT/scanout"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$dpu" -I"$OUT" "$dpu/tests/dpu_dp_smmu_host.cpp" -o "$OUT/dp-smmu"
+"$OUT/dp-smmu"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$dpu" -I"$OUT" "$dpu/tests/dpu_flip_host.cpp" -o "$OUT/dp-flip"
+"$OUT/dp-flip"
+'''

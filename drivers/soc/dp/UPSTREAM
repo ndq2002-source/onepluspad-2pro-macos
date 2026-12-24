@@ -2,3 +2,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro
 Commit: 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 License: BSD-2-Clause-Patent; Wcd9390.h: GPL-2.0-only.
+DpStream.h: package/PianoDp/DpStream.h at db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later.
+DpSource.h: package/PianoDp/{DpComboPhy.cpp,DpAuxEngine.cpp,DpLinkRegs.h} at db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later.
+Sm8750DpVideo.h: package/PianoDp/{DpSm8750.cpp,DpAuxEngine.cpp,DpLinkRegs.h} at db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later.
+DpCta.inc generated from linux-sm8750 drivers/gpu/drm/drm_edid.c edid_cea_modes_1, pinned in pins/dp.lock.toml.

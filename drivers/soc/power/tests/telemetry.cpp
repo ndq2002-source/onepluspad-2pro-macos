@@ -77,6 +77,9 @@ static void testSupervoocPump() {
     view.online = true;
     view.pump = true;
     view.path = PathPump;
+    // Opening the PHY is not an adapter response.
+    PowerValues probe = mapPower(b, c, view, now);
+    assert(probe.description && strcmp(probe.description, "USB DCP") == 0);
     view.svooc = true;
     view.pumpMv = 10900;
     view.pumpMa = 4120;

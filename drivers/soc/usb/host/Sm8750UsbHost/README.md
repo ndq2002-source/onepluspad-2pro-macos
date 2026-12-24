@@ -109,3 +109,14 @@ rejected usb-a2c after the DWC3 host switch and H5 No-Op had already succeeded.
 failed; loan-start failures log their step before cleanup. This gate does not
 prove Apple's command DMA or peripheral enumeration. The existing deadline,
 Apple stop, callback drain and gadget reclaim requirements still apply.
+
+### DP at host handoff
+
+With xHCI halted and the clock loan held, two asserted GCC resets (both
+words exactly 1) allow the negotiated route to start without reading PCS
+under reset. With only USB3 held (1/0 on permanent boot), release USB3
+and preserve the six DP_COM controls without toggling the common reset.
+Reject active DP or unknown modes. Leave the opposite pair (0/1) alone.
+Restore the entry state on rollback or after DP drain and xHCI stop. DpHostEntry on Sm8750Dp records
+the initial route, reset samples and selection. Unsampled words default to
+ffffffff. An installed mux alone does not demonstrate video output.

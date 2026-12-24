@@ -17,6 +17,13 @@
     "com.apple.kpi.unsupported": "18.0.0"
   },
   "personalities": {
+    "NativeGopDisplayExternal": {
+      "CFBundleIdentifier": "org.erhai.driver.NativeGopDisplay",
+      "IOClass": "NativeGopDisplay",
+      "IOProviderClass": "ErhaiDpPort",
+      "NativeGopDisplayRole": "erhai-dp-physical",
+      "IOProbeScore": 5000
+    },
     "NativeGopDisplay": {
       "CFBundleIdentifier": "org.erhai.driver.NativeGopDisplay",
       "IOClass": "NativeGopDisplay",

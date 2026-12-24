@@ -20,10 +20,16 @@ struct DpExternalTiming {
   constexpr bool operator==(const DpExternalTiming &) const = default;
 };
 
+constexpr bool betterRaster(const DpExternalTiming &a, const DpExternalTiming &b)
+{
+  const auto area = [](const auto &m) { return uint32_t(m.horizontal.active) * m.vertical.active; };
+  return area(a) != area(b) ? area(a) > area(b) : a.refresh16_16 > b.refresh16_16;
+}
+
 struct DpExternalModes {
-  static constexpr size_t kMaxModes = 16;
+  static constexpr size_t kMaxModes = EdidInfo::kMaxModes;
   static constexpr uint32_t kFirstTimingId = 1000;
-  size_t count = 0;
+  size_t count = 0, selected = 0;
   DpExternalTiming modes[kMaxModes]{};
 
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
@@ -35,12 +41,14 @@ static_assert(uint64_t(kDpHbr3Khz) * 4 * 8 * kDpTuMaxValidSymbols / (kDpRgb8Bits
 
 // Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
-inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
+inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
+                                             bool (*accept)(DpLink, const DpExternalTiming &) = nullptr)
 {
   DpExternalModes table;
   if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
+  bool baseAdmitted = false;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
@@ -58,11 +66,17 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
         {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
         pixelHz, uint32_t(refresh),
       };
+      if (accept && !accept(link, timing)) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
       if (index != table.count) continue;
+      // Preserve the base timing when admitted. Otherwise select the largest
+      // raster, then highest refresh, without changing EDID order or IDs.
+      if (edid.basePreferred && i == 0 && !mode.vic) baseAdmitted = true;
+      const auto &best = table.modes[table.selected];
+      if (!baseAdmitted && betterRaster(timing, best))
+        table.selected = table.count;
       table.modes[table.count++] = timing;
-      if (table.count == DpExternalModes::kMaxModes) return table;
     }
   }
   return table;

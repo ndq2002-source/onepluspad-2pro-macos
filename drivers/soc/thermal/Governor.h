@@ -156,14 +156,36 @@ class Tracker {
   uint64_t inputBoostUntilAbs = 0;
   CoreLoad cores[kCores]{};
 
-  void boostInput(uint64_t now, uint64_t durationAbs)
+  uint64_t quietUntilAbs = 0;
+  bool warm = false;
+
+  // Local policy from the sustained-performance plan, in deci-C. This only
+  // withdraws speculative floors. Missing zones cannot establish cooling.
+  bool updateHeat(int peak, bool complete)
   {
-    if (!durationAbs) return;
-    const uint64_t until = now + durationAbs;
+    const bool next = peak >= 950 || (underPressure() && (!complete || peak > 850));
+    __atomic_store_n(&warm, next, __ATOMIC_RELAXED);
+    return next;
+  }
+
+  bool underPressure() const { return __atomic_load_n(&warm, __ATOMIC_RELAXED); }
+
+  bool boostInput(uint64_t now, uint64_t durationAbs)
+  {
+    if (!durationAbs) return false;
+    // Track the end of the input train separately from its admitted floor.
+    // A delayed producer must never shorten a newer quiet interval.
+    const uint64_t end = now + durationAbs;
+    uint64_t quiet = __atomic_load_n(&quietUntilAbs, __ATOMIC_RELAXED);
+    while (end > quiet &&
+           !__atomic_compare_exchange_n(&quietUntilAbs, &quiet, end, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (now < quiet && underPressure()) return false;
+
     uint64_t prev = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_RELAXED);
-    while (until > prev &&
-           !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    while (end > prev &&
+           !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, end, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+    return true;
   }
 
   uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now) const
@@ -362,7 +384,7 @@ class Tracker {
       const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
       if (req > peak) peak = req;
     }
-    const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
+    const uint32_t burstFloor = underPressure() ? 0 : domainInteractiveFloorKhz(coreMask, now);
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;

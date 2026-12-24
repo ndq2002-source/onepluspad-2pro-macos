@@ -7,6 +7,9 @@
 #include <stdint.h>
 
 namespace erhaipower {
+// Stock target_vbus_mv minus CP_MAX_VOLT_DELTA (V3757, V3777).
+constexpr int kPpsCeilingMv = 10500;
+
 // What the pump session reports each tick (the serial fields of the Linux
 // probe status).
 struct PumpStatus {

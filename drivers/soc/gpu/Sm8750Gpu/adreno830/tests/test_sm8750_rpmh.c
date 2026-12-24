@@ -868,15 +868,21 @@ static void test_tcs_read(unsigned major)
     m->regs[(at + 8) / 4] = 0xdeadbeef;
     m->regs[(at + 16) / 4] = 0x12345678;
     m->read_response = 0x20234567;
+    m->ignored = tcs(0) + m->wait;
     uint32_t data = 0;
     CHECK(Sm8750RpmhReadActive(&io, 0x50000, &data, &r) == Sm8750RpmhOk);
     CHECK(data == m->read_response && r.step == Sm8750RpmhStepDone && r.command[0] == 0x10100);
-    CHECK(m->nsent == 1 && m->sent[0].wait == 1 && m->sent[0].n == 1);
+    CHECK(m->nsent == 1 && m->sent[0].wait == 0 && m->sent[0].n == 1);
     CHECK(m->sent[0].msgid[0] == 0x108 && m->sent[0].addr[0] == 0x50000 && m->sent[0].data[0] == 0xdeadbeef);
     for (unsigned i = 0; i < m->nlog; ++i)
         CHECK(m->log[i].reg != at + 8 && m->log[i].reg != at + 16);
     CHECK(reg_of(m, 0xd00) == 0x87 && reg_of(m, tcs(0) + m->enable) == 0 && Sm8750RpmhDrv2Owner() == 0);
 
+    m->ignored = at + 4;
+    CHECK(Sm8750RpmhReadActive(&io, 0x30000, &data, &r) == Sm8750RpmhIoError);
+    CHECK(r.step == Sm8750RpmhStepProgram && r.reg == at + 4 && r.expect == 0x30000 && r.value == 0x50000);
+    CHECK(data == m->read_response && m->nsent == 1 && reg_of(m, 0xd00) == 0x87 && !Sm8750RpmhDrv2Owner());
+    m->ignored = 0;
     const unsigned writes = m->writes;
     CHECK(Sm8750RpmhReadActive(&io, 0, &data, &r) == Sm8750RpmhArgument && m->writes == writes);
     m->complete_ms = -1;
@@ -884,6 +890,50 @@ static void test_tcs_read(unsigned major)
     CHECK(Sm8750RpmhReadActive(&io, 0x30000, &data, &r) == Sm8750RpmhTimeout);
     CHECK(data == 0x456 && r.step == Sm8750RpmhStepPoll && m->sent[1].msgid[0] == 0x108);
     CHECK(reg_of(m, tcs(0) + m->enable) == 1 && Sm8750RpmhDrv2Owner() == 0);
+    for (unsigned i = 0; i < m->nlog; ++i)
+        CHECK(m->log[i].reg != tcs(0) + m->wait);
+    free(m);
+
+    m = rsc_new(major, 16);
+    io = rsc_io(m);
+    m->ignored = 0xd08; /* W1C not yet visible. */
+    for (unsigned slot = 0; slot < Sm8750RpmhActiveTcs; ++slot) {
+        m->read_response = 0x100 + slot;
+        CHECK(Sm8750RpmhReadActive(&io, 0x50000, &data, &r) == Sm8750RpmhOk);
+        CHECK(r.tcs == slot && data == m->read_response && m->nsent == slot + 1);
+    }
+    unsigned clears = 0;
+    for (unsigned i = 0; i < m->nlog; ++i) {
+        if (m->log[i].reg != 0xd08)
+            continue;
+        CHECK(m->log[i].value == (1u << clears));
+        ++clears;
+    }
+    CHECK(clears == 3 && reg_of(m, 0xd04) == 7);
+    CHECK(Sm8750RpmhReadActive(&io, 0x50000, &data, &r) == Sm8750RpmhBusy);
+    CHECK(r.busy == 7 && m->nsent == 3 && data == 0x102 && !Sm8750RpmhDrv2Owner());
+    m->regs[0xd04 / 4] &= ~2u;
+    m->ignored = 0;
+    m->read_response = 0x123;
+    CHECK(Sm8750RpmhReadActive(&io, 0x50000, &data, &r) == Sm8750RpmhOk);
+    CHECK(r.tcs == 1 && data == 0x123 && reg_of(m, 0xd04) == 5);
+    free(m);
+
+    m = rsc_new(major, 16);
+    io = rsc_io(m);
+    m->regs[0xd00 / 4] = 0x86;
+    m->lost_after_trigger = 0xd00;
+    CHECK(Sm8750RpmhReadActive(&io, 0x50000, &data, &r) == Sm8750RpmhIoError);
+    CHECK(r.step == Sm8750RpmhStepCleanup && r.reg == 0xd00 && data == 0x123 && !Sm8750RpmhDrv2Owner());
+    free(m);
+
+    m = rsc_new(major, 16);
+    io = rsc_io(m);
+    m->ignored = 0xd08;
+    const Sm8750RpmhCmd cmd = {0x50000, 0x60000001};
+    /* Writes now go through the XNU batch service, independent of this stale MMIO IRQ. */
+    CHECK(Sm8750RpmhWriteActive(&io, &cmd, 1, 1, &r) == Sm8750RpmhOk);
+    CHECK(r.step == Sm8750RpmhStepDone && m->nsent == 1);
     free(m);
 }
 

@@ -424,6 +424,7 @@ struct HostHw {
   Ram &ram;
   uint64_t now = 0, nextFrame = 8333;
   bool irq = true, deliver = true, irqDead = false;
+  DpIrq dpIrq{};
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
   uint64_t vsyncAbs = 0, vsyncSeq = 0;
@@ -457,8 +458,10 @@ struct HostHw {
     now = nextFrame;
     nextFrame += 8333;
     dpu.frame();
-    if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
-      const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { dpu.wr(pa, v); });
+    if (irqLive() && deliver && dpu.rd(kMdss + kMdssIntrStatus)) {
+      const auto result = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); },
+                                     [&](uint64_t pa, uint32_t v) { dpu.wr(pa, v); }, dpIrq);
+      const auto bits = result.dpu;
       if (bits) {
         sticky |= bits;
         ++handled;
@@ -470,7 +473,7 @@ struct HostHw {
             dpu.wr(kMdp + kTopIntrEn, dpu.rd(kMdp + kTopIntrEn) & ~kVsyncIntf1);
           }
         }
-      } else {
+      } else if (result.stray()) {
         ++strays;
       }
     }
@@ -623,6 +626,15 @@ struct Rig {
     dpu.writes.clear();
     f.cfg.holdMs = 100;
     f.cfg.minuteMs = 1000;
+  }
+  ~Rig()
+  {
+    // A test may end while scanout still owns surfaces. Destroy only
+    // attached model cookies, without touching expired FakeSurface objects.
+    for (auto &slot : f.slots.slot)
+      if (slot.key) delete static_cast<Cookie *>(slot.cookie);
+    for (auto &slot : f.cursorSlots.slot)
+      if (slot.key) delete static_cast<Cookie *>(slot.cookie);
   }
   bool ready(bool identity = false)
   {
@@ -1428,18 +1440,78 @@ static void testSafety()
   }
 }
 
+static void testSharedIrq()
+{
+  Rig r;
+  auto &h = r.hw;
+  auto &d = r.dpu;
+  h.attachIrq();
+  d.en = 0;
+  struct Child {
+    DpuModel &dpu;
+    unsigned calls = 0;
+    bool claim = true;
+  } child{d};
+  const DpIrq route{[](void *ctx) {
+    auto &c = *static_cast<Child *>(ctx);
+    ++c.calls;
+    if (c.claim) c.dpu.mdssOther &= ~0x1000u;
+    return c.claim;
+  }, &child};
+
+  h.dpIrq = route;
+  d.mdssOther = 0x1000;
+  h.tick();
+  CHECK(child.calls == 1 && !h.strays && !h.gen && !h.sticky && !h.vsyncSeq && !h.handled);
+  d.mdssOther = 0x1030;
+  d.en = kVsyncIntf1;
+  h.tick();
+  CHECK(child.calls == 2 && d.mdssOther == 0x30 && !(d.status & kVsyncIntf1));
+  CHECK(h.gen == 1 && h.sticky == kVsyncIntf1 && h.vsyncSeq == 1 && !h.strays);
+  d.en = 0;
+  h.tick();
+  CHECK(child.calls == 2 && h.strays == 1);
+  child.claim = false;
+  d.mdssOther = 0x1000;
+  h.tick();
+  CHECK(child.calls == 3 && h.strays == 2 && h.gen == 1);
+  d.en = kVsyncIntf1;
+  h.tick();
+  CHECK(child.calls == 4 && h.strays == 2 && h.gen == 2 && h.vsyncSeq == 2);
+  h.dpIrq = {};
+  h.tick();
+  CHECK(child.calls == 4 && h.gen == 3 && h.vsyncSeq == 3 && h.strays == 2);
+  d.en = 0;
+  h.tick();
+  CHECK(child.calls == 4 && h.strays == 3 && h.irqLive());
+
+  // The child may deassert its source before the DPU runs.
+  unsigned snapshots = 0;
+  child.claim = true;
+  d.en = d.status = kVsyncIntf1;
+  auto result = serviceIrq([&](uint64_t pa) {
+    if (pa == kMdss + kMdssIntrStatus) {
+      CHECK(++snapshots == 1);
+      return 0x1001u;
+    }
+    CHECK(child.calls == 5);
+    return d.rd(pa);
+  }, [&](uint64_t pa, uint32_t v) { d.wr(pa, v); }, route);
+  CHECK(snapshots == 1 && result.dpHandled && result.dpu == kVsyncIntf1 && !result.stray());
+}
+
 static void testIrq()
 {
   DpuModel d;
   auto rd = [&](uint64_t pa) { return d.rd(pa); };
   auto wr = [&](uint64_t pa, uint32_t v) { d.wr(pa, v); };
-  CHECK(serviceIrq(rd, wr) == 0);                         // nothing pending: a stray
+  CHECK(serviceIrq(rd, wr).stray());                         // nothing pending: a stray
   d.status = kVsyncIntf1 | 1u << 29;
-  CHECK(serviceIrq(rd, wr) == 0);                         // pending but not enabled: the line is low, a stray
+  CHECK(serviceIrq(rd, wr).stray());                         // pending but not enabled: the line is low, a stray
   d.en = kVsyncIntf1;
-  CHECK(serviceIrq(rd, wr) == kVsyncIntf1 && d.status == 1u << 29);   // ours cleared, the rest kept
+  CHECK(serviceIrq(rd, wr).dpu == kVsyncIntf1 && d.status == 1u << 29);   // ours cleared, the rest kept
   d.mdssOther = 1u << 4;
-  CHECK(serviceIrq(rd, wr) == 0);                         // DSI0's: not the DPU's
+  CHECK(serviceIrq(rd, wr).stray());                         // DSI0's: not the DPU's
   // Interrupts that never come: three misses, then polled; the flips still latch.
   Rig r;
   CHECK(r.ready());
@@ -2073,6 +2145,23 @@ int main(int argc, char **argv)
     }
     return 0;
   }
+  for (unsigned level : {3u, 4u}) {
+    Rig r;
+    static Rig *active;
+    static unsigned calls;
+    active = &r;
+    calls = 0;
+    r.f.cfg.level = level;
+    CHECK(r.f.ladder(r.s, r.m, false, [](const SmmuSurvey &, const sm::BankPlan &bank, const sm::Tables &tables) {
+      ++calls;
+      CHECK(bank.ok && active->smmu.writes.empty());
+      CHECK(sm::lookup(tables, uint32_t(kSplash)).ok);
+      // No reservation available. Internal flips must still reach ready.
+    }));
+    CHECK(calls == unsigned(level == 4));
+    CHECK(level != 4 || r.f.state == State::ready);
+    active = nullptr;
+  }
   testTables();
   testSlotClockWrap();
   testPlan();
@@ -2084,6 +2173,7 @@ int main(int argc, char **argv)
   testConditionalClean();
   testVariants();
   testSafety();
+  testSharedIrq();
   testIrq();
   testSharedPrepare();
   testCheckSurface();

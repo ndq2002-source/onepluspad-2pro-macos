@@ -254,31 +254,230 @@ struct Picture {
   uint32_t nalType = 0;
 };
 // Check for an unescaped 4-byte Annex-B start code inside a length-prefixed NALU.
-inline bool hasStartCode4(const uint8_t *p, uint32_t n) {
+inline uint32_t firstStartCode4(const uint8_t *p, uint32_t n) {
   for (uint32_t i = 0; i + 4 <= n; ++i)
-    if (!p[i] && !p[i + 1] && !p[i + 2] && p[i + 3] == 1) return true;
+    if (!p[i] && !p[i + 1] && !p[i + 2] && p[i + 3] == 1) return i;
+  return n;
+}
+// H.264 Annex B.1.2/B.2 and 7.4.1.2.3/7.4.1.2.4. Some samples give one outer
+// length for an Annex B group of one or more progressive pictures. Strip
+// Annex B leading zero_byte padding before a start code so trailing zeros never
+// stick to the preceding NAL unit.
+// Bounded to stream::Credits (8) to cap per-record AuSpan storage and in-flight internal tokens.
+constexpr uint32_t kMaxGroupedAus = 8;
+struct AuSpan {
+  uint32_t offset = 0;
+  uint32_t bytes = 0;
+};
+inline uint32_t delimiter(const uint8_t *p, uint32_t n, uint32_t &width) {
+  for (uint32_t i = 0; i + 3 <= n; ++i) {
+    if (p[i] || p[i+1]) continue;
+    if (p[i+2] == 1) {
+      width = 3;
+      while (i && !p[i - 1]) { --i; ++width; }
+      return i;
+    }
+    if (i + 4 <= n && !p[i+2] && p[i+3] == 1) {
+      width = 4;
+      while (i && !p[i - 1]) { --i; ++width; }
+      return i;
+    }
+  }
+  width = 0;
+  return n;
+}
+struct SliceIdentity {
+  uint32_t mb, frame, idrId, poc, kind;
+  int32_t bottom;
+  bool reference;
+  bool read(const uint8_t *p, uint32_t n, const Config &c) {
+    Bits b{p + 1,n - 1};
+    kind = p[0] & 31;
+    reference = (p[0] & 0x60) != 0;
+    mb = b.ue();
+    const auto type = b.ue();
+    if (type > 9 || mb >= c.s.macroblocks() || b.ue() != c.p.id) return false;
+    frame = b.read(c.s.frameBits);
+    idrId = kind == 5 ? b.ue() : 0;
+    if (kind == 5 && (!reference || frame || idrId > 65535 || type % 5 != 2)) return false;
+    poc = c.s.pocType ? 0 : b.read(c.s.pocBits);
+    bottom = !c.s.pocType && c.p.bottomPoc ? b.se() : 0;
+    return b.good && b.byte < b.n;
+  }
+  bool follows(const SliceIdentity &a) const {
+    return mb > a.mb && kind == a.kind && reference == a.reference && frame == a.frame &&
+           idrId == a.idrId && poc == a.poc && bottom == a.bottom;
+  }
+  // H.264 7.4.1.2.4 for progressive pictures (pocType != 1).
+  bool startsNewPicture(const SliceIdentity &a, uint32_t pocType) const {
+    return mb == 0 && (frame != a.frame || reference != a.reference ||
+                       (kind == 5) != (a.kind == 5) || (kind == 5 && idrId != a.idrId) ||
+                       (!pocType && (poc != a.poc || bottom != a.bottom)));
+  }
+};
+inline bool configuredSet(const uint8_t *p, uint32_t n, const Config &c) {
+  for (uint32_t at = 4; at < c.setBytes;) {
+    const uint32_t len = firstStartCode4(c.sets + at,c.setBytes - at);
+    if (len == n && !memcmp(p,c.sets + at,n)) return true;
+    at += len + 4;
+  }
   return false;
+}
+// H.264 7.3.2.3.1 and 7.3.2.3.2: SEI payload sizes count RBSP bytes.
+inline bool seiMessages(const uint8_t *p, uint32_t n) {
+  if (n < 4 || p[0] != 6 || p[n-1] != 0x80) return false;
+  Bits bits{p+1,n-2};
+  while (bits.byte < bits.n) {
+    while (bits.read(8) == 255) {}
+    uint64_t size = 0;
+    uint32_t part;
+    do { part = bits.read(8); size += part; } while (part == 255);
+    if (!bits.good || size > bits.n - bits.byte) return false;
+    for (uint32_t i = 0; i < size; ++i) bits.read(8);
+    if (!bits.good) return false;
+  }
+  return true;
+}
+// H.264 7.3.2.7: filler_data_rbsp is zero or more 0xff bytes then 0x80.
+inline bool fillerData(const uint8_t *p, uint32_t n) {
+  if (n < 2 || p[0] != 12 || p[n - 1] != 0x80) return false;
+  for (uint32_t i = 1; i + 1 < n; ++i)
+    if (p[i] != 0xff) return false;
+  return true;
+}
+// Count first, then fill the exact allocation. When spans is supplied, split
+// consecutive progressive access units (up to kMaxGroupedAus) per H.264
+// 7.4.1.2.3/7.4.1.2.4; otherwise require a single picture. The ordinary AVCC
+// validator still checks each resulting AU before normalization.
+inline uint32_t groupedLengths(const uint8_t *p, uint32_t n, const Config &c, uint8_t *out, uint32_t cap,
+                               AuSpan *spans = nullptr, uint32_t *spanCount = nullptr) {
+  if (!c.valid() || c.p.spsId != c.s.id || c.s.pocType == 1 || n > MaxAu || cap > MaxAu) return 0;
+  const uint32_t maxAus = spans ? kMaxGroupedAus : 1u;
+  SliceIdentity previous{};
+  uint32_t used = 0, auStart = 0, count = 0;
+  bool have = false, ended = false, endedStream = false, requireIdr = false;
+  auto closeAu = [&]() -> bool {
+    if (!have || count >= maxAus) return false;
+    if (spans) spans[count] = AuSpan{auStart, used - auStart};
+    ++count;
+    auStart = used;
+    have = false;
+    requireIdr = ended;
+    ended = false;
+    previous = SliceIdentity{};
+    return true;
+  };
+  for (uint32_t at = 4; at < n;) {
+    if (endedStream) return 0;
+    uint32_t width = 0;
+    const auto *nal = p + at;
+    const uint32_t len = delimiter(nal,n - at,width);
+    if (!len || len > cap - used || cap - used - len < 4 || (nal[0] & 0x80)) return 0;
+    const auto kind = nal[0] & 31;
+    if (kind == 1 || kind == 5) {
+      // Match avc::accessUnit(): skip ebsp() over VCL CABAC payload (delimiter() already splits start codes).
+      if (len < 2) return 0;
+      SliceIdentity slice{};
+      if (!slice.read(nal,len,c)) return 0;
+      if (have) {
+        if (!ended && slice.follows(previous)) {
+          previous = slice;
+        } else if (ended ? (slice.mb == 0 && kind == 5) : slice.startsNewPicture(previous,c.s.pocType)) {
+          // H.264 7.4.1.2.1: after end_of_seq, the next VCL NAL starts a new CVS (IDR) even if idr_pic_id resets to 0.
+          if (!closeAu()) return 0;
+          requireIdr = false;
+          previous = slice;
+          have = true;
+        } else {
+          return 0;
+        }
+      } else {
+        if (slice.mb != 0 || (requireIdr && kind != 5)) return 0;
+        requireIdr = false;
+        previous = slice;
+        have = true;
+      }
+    } else if (kind == 9) {
+      if (nal[0] != 9 || len != 2 || (nal[1] & 31) != 16) return 0;
+      if (have) {
+        if (!closeAu()) return 0;
+      } else if (used != auStart) {
+        return 0;
+      }
+    } else if (kind == 7 || kind == 8) {
+      if (!ebsp(nal,len) || !configuredSet(nal,len,c)) return 0;
+      if (have && !closeAu()) return 0;
+    } else if (kind == 6) {
+      if (!ebsp(nal,len) || !seiMessages(nal,len)) return 0;
+      if (have && !closeAu()) return 0;
+    } else if (kind == 12) {
+      // H.264 7.4.1.2.3: filler data shall not precede the first VCL NAL unit of an access unit.
+      if (!have || ended || !fillerData(nal,len)) return 0;
+    } else if (kind == 10) {
+      if (!have || ended || nal[0] != 10 || len != 1) return 0;
+      ended = true;
+    } else if (kind == 11) {
+      if (!have || nal[0] != 11 || len != 1) return 0;
+      ended = true;
+      endedStream = true;
+    } else {
+      return 0;
+    }
+    if (out) {
+      for (unsigned j = 0; j < 4; ++j) out[used+j] = uint8_t(len >> (24 - 8*j));
+      memcpy(out + used + 4,nal,len);
+    }
+    used += len + 4;
+    at += len + width;
+    if (width && at == n) return 0;
+  }
+  if (!closeAu()) return 0;
+  if (spanCount) *spanCount = count;
+  return used;
 }
 // Validate AVCC framing and NALU headers; pass in-band parameter sets and
 // non-VCL NALUs straight through to the stateful VPU firmware.
-inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
-  if (!p || !c.valid() || n < 5 || n > MaxAu) return false;
+inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr,
+                       const char **decision = nullptr) {
+  auto reject = [&](const char *reason) {
+    if (decision) *decision = reason;
+    return false;
+  };
+  if (!p || !c.valid()) return reject("avc-input");
+  if (n < 5 || n > MaxAu) return reject("avc-sample-size");
   uint32_t at = 0; bool have = false;
   Picture first;
   while (at != n) {
-    if (n - at < 4) return false;
+    if (n - at < 4) return reject("avc-short-prefix");
     const uint32_t len = uint32_t(p[at]) << 24 | uint32_t(p[at+1]) << 16 | uint32_t(p[at+2]) << 8 | p[at+3]; at += 4;
-    if (!len || len > n - at || (p[at] & 0x80) || hasStartCode4(p + at, len)) return false;
+    if (!len) return reject("avc-empty-nal");
+    if (len > n - at) return reject("avc-length-overrun");
+    if (p[at] & 0x80) return reject("avc-forbidden-bit");
     const uint32_t kind = p[at] & 31;
-    if (!kind) return false;
+    const uint32_t split = firstStartCode4(p + at, len);
+    if (split != len) {
+      // Describe only the first delimiter. Matching type bits do not establish picture identity.
+      if (!split) return reject("avc-sc4-empty-left");
+      if (split + 4 == len) return reject("avc-sc4-empty-right");
+      if (at != 4 || len != n - at) return reject("avc-sc4-outer-bytes");
+      const uint8_t next = p[at + split + 4];
+      if (next & 0x80) return reject("avc-sc4-forbidden");
+      const uint32_t right = next & 31;
+      if (kind == 1 && right == 1) return reject("avc-sc4-type1-pair");
+      if (kind == 5 && right == 5) return reject("avc-sc4-type5-pair");
+      if ((kind == 1 || kind == 5) && (right == 1 || right == 5)) return reject("avc-start-code");
+      return reject("avc-sc4-other");
+    }
+    if (!kind) return reject("avc-type-zero");
     if (kind == 1 || kind == 5) {
-      if (len < 2) return false;
+      if (len < 2) return reject("avc-short-slice");
       if (!have) { first = Picture{kind == 5, (p[at] & 0x60) != 0, kind}; have = true; }
     }
     at += len;
   }
-  if (have && picture) *picture = first;
-  return have;
+  if (!have) return reject("avc-no-slice");
+  if (picture) *picture = first;
+  return true;
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
   if (!out || !accessUnit(p, n, c)) return 0;

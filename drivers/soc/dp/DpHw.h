@@ -24,11 +24,22 @@ constexpr uint32_t kAhbHwVersion = 0x00, kAhbSwReset = 0x10, kAhbPhyCtrl = 0x14,
                    kAhbIntrStatus = 0x20, kAhbIntrStatus2 = 0x24, kAhbIntrStatus3 = 0x28, kAhbIntrStatus4 = 0x2c, kAhbIntrMask4 = 0x30;
 // aux (msm dp_reg.h, offsets from the aux block): HPD_CTRL bit 0 HPD enable; HPD_INT_STATUS 31:29 the HPD state (0 disconnected,
 // 1 pending, 2 connected); HPD_INT_MASK; REFTIMER bit 16 enable; AUX_CTRL bit 0 enable; AUX_TRANS_CTRL; AUX_STATUS. AUX_DATA (0x34)
-// is the transaction FIFO and HPD_INT_ACK (0x08) an acknowledge register: never read (a FIFO read has an effect).
+// consumes FIFO entries on read, so only the transaction owner may drain it. Never read HPD_INT_ACK.
 constexpr uint32_t kAuxHpdCtrl = 0x00, kAuxHpdIntStatus = 0x04, kAuxHpdIntMask = 0x0c, kAuxHpdRefTimer = 0x18, kAuxHpdEventTime0 = 0x1c,
                    kAuxHpdEventTime1 = 0x20, kAuxCtrl = 0x30, kAuxTransCtrl = 0x38, kAuxTimeoutCount = 0x3c, kAuxLimits = 0x40,
                    kAuxStatus = 0x44;
-constexpr uint32_t kAuxDataNeverRead = 0x34, kAuxHpdAckNeverRead = 0x08;
+constexpr uint32_t kAuxData = 0x34, kAuxHpdAckNeverRead = 0x08;
+constexpr uint32_t kAuxPhyIrqClear = 0x4c, kAuxPhyIrqStatus = 0xbc;
+static_assert(kAuxPhyIrqStatus + sizeof(uint32_t) <= kDpAuxBytes);
+
+// dp_reg.h:27-37, dp_ctrl.c:36-49. STATUS1 has status, acknowledge, mask triplets.
+constexpr uint32_t kAuxDone = 1u << 3, kAuxWrongAddress = 1u << 6, kAuxTimeout = 1u << 9,
+                   kAuxNackDefer = 1u << 12, kAuxWrongCount = 1u << 15, kAuxI2cNack = 1u << 18,
+                   kAuxI2cDefer = 1u << 21, kAuxPllUnlocked = 1u << 24, kAuxPhyError = 1u << 27;
+constexpr uint32_t kAuxIrqSources = kAuxDone | kAuxWrongAddress | kAuxTimeout | kAuxNackDefer |
+                                    kAuxWrongCount | kAuxI2cNack | kAuxI2cDefer | kAuxPllUnlocked | kAuxPhyError;
+constexpr uint32_t kAuxIrqMask = kAuxIrqSources << 2;
+constexpr uint32_t kAuxGo = 0x200, kAuxI2c = 0x100, kAuxIndexWrite = 0x80000000u, kAuxReadBit = 0x10;
 // link (msm dp_reg.h): MAINLINK_CTRL bit 0 enable, bit 1 reset; STATE_CTRL TPS1..4 bits 0..3, bit 7 SEND_VIDEO, bit 8 PUSH_IDLE;
 // CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 10:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
 constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkTotalHorVer = 0x1c,
@@ -36,7 +47,7 @@ constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigC
                    kLinkTu = 0x4c;
 // p0 (msm dp_reg.h, MMSS_DP_*): TIMING_ENGINE_EN bit 0, INTF_CONFIG, HSYNC_CTL, VSYNC_PERIOD_F0, DISPLAY_HCTL, TPG_MAIN_CONTROL.
 constexpr uint32_t kP0BistEnable = 0x00, kP0TimingEngineEn = 0x10, kP0IntfConfig = 0x14, kP0HsyncCtl = 0x18, kP0VsyncPeriodF0 = 0x1c,
-                   kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60;
+                   kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60, kP0DscDto = 0x7c;
 
 // ---------------------------------------------------------------------------------------------------- DISPCC's DP clocks (cc)
 // Branch CBCRs (bit 31 CLK_OFF, bit 0 enable): DPTX0 LINK 0x804c, USB_ROUTER_LINK_INTF 0x8050, LINK_INTF 0x8054, CRYPTO 0x8058,
@@ -49,13 +60,39 @@ constexpr uint32_t kCcDpAuxRcg = 0x8234, kCcDpLinkRcg = 0x81e8, kCcDpPixel0Rcg =
 constexpr uint32_t kRcgCmd = 0x0, kRcgCfg = 0x4, kRcgM = 0x8, kRcgN = 0xc, kRcgD = 0x10;
 constexpr uint32_t kRcgRootOff = 1u << 31;
 
+// clk-branch.h:63-65 and clk-branch.c:43-59. NoC FSM ON also
+// qualifies at enable. Only CLK_OFF qualifies at disable.
+constexpr bool dpBranchRunning(uint32_t branch)
+{
+  return !(branch >> 31) || ((branch >> 28) & 7u) == 2;
+}
+
+template <class Io>
+bool dpVideoBranchesOff(Io &io)
+{
+  constexpr uint32_t branches[]{kCcDpLink, kCcDpRouterLinkIntf, kCcDpLinkIntf,
+                                kCcDpCrypto, kCcDpPixel0, kCcDpPixel1};
+  for (auto offset : branches) {
+    const auto word = io.readCc(offset);
+    if ((word & 1) || dpBranchRunning(word)) return false;
+  }
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------ the QMP PHY's DP half (qmp, DT)
-// phy@88e8000 (UsbHostHw.h kQmp), sm8750_usb3dpphy_cfg with qmp_combo_offsets_v8: DP serdes +0x3000, DP TX A +0x3400, TX B +0x3800,
+// phy@88e8000 (UsbQmpHw.h kQmp), sm8750_usb3dpphy_cfg with qmp_combo_offsets_v8: DP serdes +0x3000, DP TX A +0x3400, TX B +0x3800,
 // DP_PHY +0x3c00. DP_PHY (phy-qcom-qmp-dp-phy.h): REVISION_ID0..3 +0x00..+0x0c, CFG +0x10, CFG_1 +0x14, PD_CTL +0x18, MODE +0x1c,
 // AUX_CFG0..9 +0x20..+0x44; the v6 words sm8750's layout names (qmp_v8_usb3phy_regs_layout: QSERDES_V6_DP_PHY_*): VCO_DIV +0x70,
 // AUX_INTERRUPT_STATUS +0xe0, STATUS +0xe4. The DP serdes' status words (QSERDES_V8_COM_*): CMN_STATUS +0x2c8, C_READY_STATUS +0x2f0.
 // Register access needs the PHY's power domain and its aux and com_aux clocks.
 constexpr uint32_t kQmpDpSerdes = 0x3000, kQmpDpTxA = 0x3400, kQmpDpTxB = 0x3800, kQmpDpPhy = 0x3c00;
+// Erhai returns some QMP byte registers replicated across the bus
+// (e.g. USB3 mode 0x01010101). Reject mixed lanes and failed reads.
+constexpr bool qmpByteMatches(uint32_t word, uint32_t value)
+{
+  return value <= 0xff && word != UINT32_MAX && (word == value || word == value * 0x01010101u);
+}
+
 constexpr uint32_t kDpPhyRevision0 = 0x00, kDpPhyCfg = 0x10, kDpPhyCfg1 = 0x14, kDpPhyPdCtl = 0x18, kDpPhyMode = 0x1c,
                    kDpPhyAuxCfg0 = 0x20, kDpPhyVcoDiv = 0x70, kDpPhyAuxIntStatus = 0xe0, kDpPhyStatus = 0xe4;
 constexpr unsigned kDpPhyAuxCfgCount = 10;
@@ -68,7 +105,7 @@ constexpr uint32_t kPdPoweredOff = kPdPsr;
 // The bring-up polls (qmp_v456_configure_dp_phy): C_READY_STATUS bit 0, CMN_STATUS bit 0 then bit 1, DP_PHY STATUS bit 0 (and bit 1
 // once the lanes are configured, qmp_v4_configure_dp_phy).
 constexpr uint32_t kCReady = 1u << 0, kCmnFreqDone = 1u << 0, kCmnPllLocked = 1u << 1, kPhyTsyncDone = 1u << 0, kPhyReady = 1u << 1;
-// DP_COM (UsbHostHw.h offsets): RESET_OVRD_CTRL bits (qmp): DP PHY reset 0, its mux 1, USB3 PHY reset 2, its mux 3.
+// DP_COM (UsbQmpHw.h offsets): RESET_OVRD_CTRL bits (qmp): DP PHY reset 0, its mux 1, USB3 PHY reset 2, its mux 3.
 constexpr uint32_t kOvrdDpReset = 1u << 0, kOvrdDpResetMux = 1u << 1, kOvrdUsbReset = 1u << 2, kOvrdUsbResetMux = 1u << 3;
 
 // --------------------------------------------------------------------------- the DPU's DP interfaces (msm catalog, dpu_kms.c)

@@ -78,23 +78,23 @@ struct PinInfo {
   uint8_t lanes;
   bool usb3, supported;
   uint8_t qmpMode;                       // the DP_COM mode a plug would set: 2 DP only, 3 USB3 + DP (0: none)
-  uint8_t switchEnable, switchSelect;          // the WCD9390-USBSS's ENABLE and SELECT for the normal orientation (reverse: | SBU reverse)
 };
 inline PinInfo pinInfo(uint8_t pin)
 {
   switch (pin) {
-    case 1: return {'A', 4, false, false, 0, 0, 0};
-    case 2: return {'B', 2, true, false, 0, 0, 0};
-    case 3: return {'C', 4, false, true, 2, uint8_t(0x80 | 0x60), 0x40};
-    case 4: return {'D', 2, true, true, 3, uint8_t(0x80 | 0x18 | 0x60), 0x54};
-    case 5: return {'E', 4, false, true, 2, uint8_t(0x80 | 0x60), 0x40};
-    case 6: return {'F', 2, true, true, 3, uint8_t(0x80 | 0x18 | 0x60), 0x54};
-    default: return {'-', 0, true, false, 0, 0, 0};
+    case 1: return {'A', 4, false, false, 0};
+    case 2: return {'B', 2, true, false, 0};
+    case 3: return {'C', 4, false, true, 2};
+    case 4: return {'D', 2, true, true, 3};
+    case 5: return {'E', 4, false, true, 2};
+    case 6: return {'F', 2, true, true, 3};
+    default: return {'-', 0, true, false, 0};
   }
 }
-inline uint8_t switchSelect(const PinInfo &p, bool reverse) { return uint8_t((p.switchSelect & 0x3f) | (reverse ? 0x80 : 0x40)); }
-// The USB-only state (fsa4480_set's USB mode): ENABLE DEVICE|USB, SELECT USB.
-constexpr uint8_t kWcdUsbEnable = 0x80 | 0x18, kWcdUsbSelect = 0x14;
+inline bool pinMuxMatches(const PinInfo &pin, uint8_t mux)
+{
+  return pin.supported && mux == (pin.usb3 ? kMuxUsb3Dp : kMuxDp4);
+}
 
 // --------------------------------------------------------------------------------------------------------- the link budget
 // 8b/10b: payload = lanes x rate x 8 / 10. A mode fits when pixel clock x bits per pixel stays within it (the blanking is in the pixel
@@ -169,7 +169,7 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
   if (!dpMode && r.before.dp) r.changes |= kChDpExit;
   if (dpMode && r.before.dp && e.pin != r.before.pin) r.changes |= kChPin;
   if (dpMode && !pin.supported) r.changes |= kChUnsupportedPin;
-  if (dpMode && pin.supported && ((pin.lanes == 4) != (e.mux == kMuxDp4))) r.changes |= kChPinMuxMismatch;
+  if (dpMode && pin.supported && !pinMuxMatches(pin, e.mux)) r.changes |= kChPinMuxMismatch;
   // HPD: reported with SVID DP, also in the safe state (SVID DP, no connection: an HPD-low report, Linux's special case).
   const bool hpd = attached && e.dp && e.hpd;
   if (hpd && !r.before.hpd) r.changes |= kChHpdUp;
@@ -194,7 +194,7 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
 // Published only, nothing is written: the WCD9390-USBSS words, the QMP mode, the lanes and what they carry.
 struct PlugPlan {
   bool drive = false;          // a supported pin in DP mode
-  uint8_t switchEnable = kWcdUsbEnable, switchSelect = kWcdUsbSelect, qmpMode = 1, lanes = 0;
+  uint8_t switchEnable = wcdEnable(false, true), switchSelect = wcdSelect(false, true, 0), qmpMode = 1, lanes = 0;
   bool usb3 = true;
   unsigned modes = 0;          // fittingModes(lanes): the standard modes these lanes carry, 8 bpc
 };
@@ -203,15 +203,32 @@ inline PlugPlan plugPlan(const PortState &s)
   PlugPlan p;
   if (!s.dp) return p;
   const PinInfo pin = pinInfo(s.pin);
-  if (!pin.supported || s.orientation > 1 || ((pin.lanes == 4) != (s.mux == kMuxDp4))) return p;
+  if (s.orientation > 1 || !pinMuxMatches(pin, s.mux)) return p;
   p.drive = true;
-  p.switchEnable = pin.switchEnable;
-  p.switchSelect = switchSelect(pin, s.orientation == 1);
+  // The AUX switch shares USB2 D+/D-, independent of the USB3 lane assignment.
+  p.switchEnable = wcdEnable(true, true);
+  p.switchSelect = wcdSelect(true, true, s.orientation);
   p.qmpMode = pin.qmpMode;
   p.lanes = pin.lanes;
   p.usb3 = pin.usb3;
   p.modes = fittingModes(pin.lanes);
   return p;
+}
+
+// Lane assignment only, not controller readiness. While DP owns the PHY, dropping DP
+// preserves shared USB3 lanes only in the same orientation (linux-sm8750 e8702034,
+// phy-qcom-qmp-combo.c:5260-5272). Use the routed pin, never the trained lane count.
+inline bool usb3LanesCompatible(const PortState &requested, const PortState *heldDp)
+{
+  if (requested.dp) {
+    const auto plan = plugPlan(requested);
+    if (!plan.drive || !plan.usb3) return false;
+  } else if (requested.mux != kMuxUsb3 || requested.orientation > 1) {
+    return false;
+  }
+  if (!heldDp) return true;
+  const auto held = plugPlan(*heldDp);
+  return held.drive && held.usb3 && heldDp->orientation == requested.orientation;
 }
 
 }  // namespace sm8750dp

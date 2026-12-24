@@ -210,6 +210,21 @@ int main() {
         t.f.port = {}; t.f.usb.online = false; t.tick();
         assert(t.m.lastCharge.path == Supply::Fixed9 && t.m.lastCharge.peakMw == 18900);
     }
+    {
+        Sim s;
+        s.f.usb.adapterType = 8;
+        s.f.port.pdo[0] &= ~(1u << 26);
+        const auto source = classify(s.f, s.m.fixedMv);
+        assert(voocRetryHint(source, 2, 20, 10) == 20);
+        assert(voocRetryHint(source, 2, 10, 20) == 20);
+        assert(!voocRetryHint(source, -1, 20, 0) && !voocRetryHint(source, 0x81, 20, 0));
+        assert(voocRetryHint(source, -1, 20, 10) == 10);
+        assert(voocRetryHint(source, 0, 20, 10) == 10);
+        s.f.port.pdo[0] |= 1u << 26;
+        assert(!voocRetryHint(classify(s.f, s.m.fixedMv), 2, 20, 10));
+        s.f.port.known = false;
+        assert(!voocRetryHint(classify(s.f, s.m.fixedMv), 2, 20, 10));
+    }
     { // Property 6 may report SDP; property 7 says PD_SDP and UCSI has a fixed 9 V object.
         Sim s; s.tick();
         const int fv = s.find(Fv, 4490), limit = s.find(Icl, 500000), pdo = s.find(Pdo, 9000);
@@ -230,6 +245,42 @@ int main() {
         s.f.port.known = true; s.f.port.pdos = 0; s.run(8000);
         s.f.port.pdos = 2; s.run(8000);
         assert(s.find(Pdo, 5000) < 0 && s.count(Icl, at) == 1 && s.m.raised(s.f));
+    }
+    { // Refused raise and refused undo: do not issue another raise over a pending rollback.
+        Sim s; s.reject = Pdo; s.tick(); s.run(24000, 1000);
+        assert(s.find(Pdo, 5000) > s.find(Pdo, 9000) && s.f.usb.iclUA == 500000);
+        assert(s.find(Pdo, 9000, s.find(Pdo, 5000)) < 0);
+        assert(s.m.supply.fixedRollback && s.m.supply.fixedWriteResult == 7);
+        s.m.wake(0); s.m.transportReset(); s.tick();
+        assert(s.f.usb.iclUA == 500000 && s.m.supply.fixedRollback);
+        s.reject = -1; s.f.usb.vbusUV = 7500000; s.run(8000, 1000);
+        assert(s.f.usb.iclUA == 500000);
+        s.f.usb.vbusUV = 6500000; s.tick();
+        assert(s.f.usb.iclUA == 1500000 && !s.m.supply.fixedRollback);
+    }
+    { // A timed-out raise may still have reached the adapter.
+        Sim s;
+        while (s.find(Icl, 500000) < 0) { bool wrote = s.step(); assert(wrote); }
+        s.results = {-60}; s.tick(1000);
+        assert(s.m.supply.fixedFailure == Supply::WriteFailed && s.m.supply.fixedWriteResult == -60);
+        s.f.usb.vbusUV = 9000000; s.run(6000, 1000);
+        assert(s.find(Pdo, 5000) > s.find(Pdo, 9000) && s.f.usb.iclUA == 500000);
+        s.f.usb.vbusUV = 5000000; s.tick(); assert(s.f.usb.iclUA == 1500000);
+    }
+    { // Losing an active contract is not a pending rise, even inside its first 15 s.
+        Sim s; s.raise(); const size_t at = s.mark();
+        s.f.usb.vbusUV = 5000000; s.tick(1000);
+        assert(s.find(Pdo, 5000, at) >= 0 && s.f.usb.iclUA == 1500000);
+        assert(s.m.supply.fixedFailure == Supply::Dropped && !s.m.supply.fixedActive);
+    }
+    { // A changed source can deliver immediately once the old request was undone.
+        Sim s; s.tick(); s.run(16000, 1000);
+        assert(s.m.supply.fixedFailures == 1 && s.m.supply.fixedFailure == Supply::NoRise);
+        s.m.wake(0); s.tick(1000);
+        assert(s.m.supply.backoffUntil > s.now);
+        s.f.port.pdo[1] = fixed(9000, 2000); s.tick(1000);
+        s.f.usb.vbusUV = 9000000; s.tick();
+        assert(s.m.supply.fixedActive && !s.m.supply.fixedFailures && s.f.usb.iclUA == 2000000);
     }
     { // VBUS does not rise within 15 s: back to 5 V, back off, try again.
         Sim s; s.tick(); size_t at = s.mark();
@@ -264,6 +315,18 @@ int main() {
         assert(c.count(Aicl) == 1 && c.count(Icl) == 0 && c.count(Pdo) == 0);
         Sim h; h.f.port.sink = false; h.run(20000);                    // the tablet is the host
         assert(h.mark() == 0);
+    }
+    { // The fixed input stays up while the charge switch is off. A command alone is not confirmation.
+        Sim s; s.tick(); s.f.usb.vbusUV = 9000000;
+        s.f.battery.mv = 4450; s.f.battery.ma = 500; s.f.battery.capacity = 10000;
+        s.run(20000); assert(!s.m.fullStopConfirmed(s.f));
+        s.run(8000); assert(s.m.fullStopConfirmed(s.f) && s.lastEnable() == 0);
+        s.f.battery.enable = 1; assert(!s.m.fullStopConfirmed(s.f));
+        s.f.battery.enable = 0; s.f.battery.enableKnown = false; assert(!s.m.fullStopConfirmed(s.f));
+        s.f.battery.enableKnown = true; s.f.battery.mv = 4400; s.f.battery.ma = 0;
+        s.run(120000); assert(s.m.fullStopConfirmed(s.f) && s.m.raised(s.f));
+        s.f.battery.mv = 4380; s.run(20000); assert(s.m.fullStopConfirmed(s.f));
+        s.tick(); assert(!s.m.fullStopConfirmed(s.f) && s.lastEnable() == 1);
     }
     { // Full above the cut-off at low current, recharge below the recharge voltage.
         Sim s; s.dcp(); s.tick();
@@ -717,6 +780,20 @@ int main() {
         assert(!n.m.pumpWant.session && n.m.supply.path == Supply::Fixed9 && n.m.pumpWant.ppsLimitMa == 0);
         n.f.usb.vbusUV = 9000000; n.tick(); assert(n.m.supply.reason == Supply::NoApdo);
     }
+    { // A prior delivery removes the ordinary quota. A gap restarts the fixed dwell,
+      // and an expired reservation cannot open even when 5 V finally arrives.
+        Sim s; s.pps(3000); s.f.pump.exhausted = true; s.tick();
+        auto &r = s.m.supply.pump.pps;
+        r.slots.deliveredNow(s.now);
+        s.f.usb.vbusUV = 9000000; s.run(80000);
+        assert(r.fixedSince && !r.reserved);
+        s.f.usb.known = false; s.tick(); assert(!r.fixedSince);
+        s.f.usb.known = true; s.run(100000); assert(!r.reserved && !r.exhaustionRetried);
+        s.run(24000); assert(r.reserved && r.exhaustionRetried);
+        s.now = r.reserveUntil + 1; s.f.usb.vbusUV = 5000000; s.tick();
+        assert(!s.m.pumpWant.session && !r.reserved);
+        s.f.usb.vbusUV = 9000000; s.run(600000); assert(!s.m.pumpWant.session && !r.reserved);
+    }
     { // A PPS session that fails: the pumps off first, then the revert in its order, and the fixed
       // contract in the same tick once VBUS is back at 5 V; PPS again from 9 V in its retry slot.
         Sim s; s.pps(3000); s.tick(1000); s.tick(1000);
@@ -762,9 +839,38 @@ int main() {
         t.run(5000, 1000); assert(t.m.supply.pump.closing && t.mark() == at);
         t.run(2000, 1000); assert(!t.m.supply.pump.closing && t.m.pumpCloseTimeouts == 1 && t.find(PpsEn, 0, at) >= 0);
     }
+    for (bool reverse : {false, true}) {
+        Sim s; s.pps(5000); s.f.port.pdos = 7;
+        s.f.port.pdo[reverse ? 3 : 2] = apdo(3300, 9900, 5000);
+        s.f.port.pdo[reverse ? 2 : 3] = apdo(3300, 11000, 5000);
+        s.f.port.pdo[4] = apdo(3300, 12000, 5000);
+        s.f.port.pdo[5] = apdo(3300, 10500, 3000);
+        s.f.port.pdo[6] = apdo(3300, 10500, 0);
+        s.f.usb.ppsMaxKnown = true; s.f.usb.ppsMaxMa = 3500;
+        s.tick(1000);
+        assert(s.m.pumpWant.ppsMaxMv == 11000 && s.m.pumpWant.ppsLimitMa == 3500);
+    }
+    for (int delta : {-1, 60000}) {
+        Sim s; s.pps(3000); s.f.pump.ready = true;
+        s.f.usb.sleptMs = 60000;
+        s.f.usb.voocHintAt = s.now + s.f.usb.sleptMs + delta;
+        const auto opened = s.now;
+        s.tick(1000);
+        assert(s.m.gateAt == opened && s.m.pumpWant.session);
+        assert(s.m.pumpWant.kind == (delta < 0 ? PumpWant::Svooc : PumpWant::Pps));
+    }
+    { // A previous charger's PD indication must not claim a new PPS source.
+        Sim s; s.pps(3000); s.f.pump.ready = true; s.f.usb.sleptMs = 60000;
+        s.f.usb.voocHintAt = s.now + s.f.usb.sleptMs; s.tick(1000);
+        s.f.usb.online = s.f.port.connected = false; s.f.usb.vbusUV = 0; s.run(6000, 1000);
+        s.f.usb.online = s.f.port.connected = true; s.f.usb.vbusUV = 5000000; s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps);
+    }
     { // SUPERVOOC first on a charger it may be; declined, PPS at 5 V without 9 V in between. A removal
       // during a PPS session holds until it closed; the revert then runs offline.
-        Sim s; s.pps(3000); s.f.pump.ready = true; s.tick(1000);
+        Sim s; s.pps(3000); s.f.pump.ready = true; s.f.usb.voocHintAt = s.now - 1; s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
+        s.f.usb.voocHintAt = 0; s.tick(1000);
         assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
         s.f.pump.end = PumpStatus::Declined; s.tick(1000); s.tick(1000);
         assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && s.count(Pdo) == 0);
@@ -775,6 +881,91 @@ int main() {
         s.stuck = false; s.run(3000, 1000);
         assert(!s.m.online && s.find(PpsEn, 0, at) >= 0 && s.find(Pdo, 5000, at) >= 0 && !s.m.supply.ppsDirty);
         at = s.mark(); s.run(20000); assert(s.mark() == at);
+    }
+    { // Late PD_SVOOC after PPS is already delivering withdraws PPS once and enters SUPERVOOC (no 30 s wait).
+        Sim s; s.pps(5000); s.f.pump.ready = true;
+        s.run(4000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && s.m.pumpWant.ppsEntered);
+        s.f.pump.delivering = true; s.tick(1000);
+        // Late hint arrives during delivery (same attachment, live OPPO 100 W dual-protocol race).
+        const uint64_t hint = s.now + s.f.usb.sleptMs;
+        s.f.usb.voocHintAt = hint;
+        s.tick(1000);
+        assert(s.m.supply.pump.reserved && s.m.supply.pump.voocHintUsedAt == hint);
+        assert(!s.m.pumpWant.session && s.m.supply.pump.closing);
+        s.f.pump.delivering = false;
+        s.run(5000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
+        // Handshake succeeds: stays on SUPERVOOC with evidence.
+        s.f.pump.responded = true; s.f.pump.delivering = true; s.run(3000, 1000);
+        assert(s.m.supply.path == Supply::Pump && s.m.supply.pump.evidence);
+        // Unplug OPPO 100 W, plug ordinary PPS (stale hint < lastDetachAt): stays in PPS, zero SVOOC probe.
+        s.f.pump.responded = s.f.pump.delivering = false;
+        s.f.usb.online = s.f.port.connected = false; s.f.usb.vbusUV = 0; s.run(6000, 1000);
+        s.f.usb.online = s.f.port.connected = true; s.f.usb.vbusUV = 5000000; s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && !s.m.supply.pump.evidence);
+        // Plug OPPO 100 W again (new hint > lastDetachAt): withdraws PPS and switches to SUPERVOOC again.
+        s.run(3000, 1000);
+        s.f.usb.voocHintAt = s.now + s.f.usb.sleptMs;
+        s.run(6000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
+    }
+    { // Late PD_SVOOC on a delivering PPS source whose SUPERVOOC probe declines returns straight to PPS without looping.
+        Sim s; s.pps(5000); s.f.pump.ready = true;
+        s.run(4000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && s.m.pumpWant.ppsEntered);
+        s.f.pump.delivering = true; s.tick(1000);
+        s.f.usb.voocHintAt = s.now + s.f.usb.sleptMs;
+        s.f.pump.delivering = false;
+        s.run(6000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
+        s.f.pump.end = PumpStatus::Declined; s.tick(1000); s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && !s.m.supply.pump.pps.fellBackAt);
+        s.f.pump.delivering = true; s.run(120000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && !s.m.supply.pump.reserved);
+    }
+    { // Late PD_SVOOC while PPS is still opening withdraws PPS immediately; same hint after idle-decline never loops.
+        Sim s; s.pps(5000); s.f.pump.ready = true;
+        s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && !s.m.pumpWant.ppsEntered);
+        s.f.usb.voocHintAt = s.now + s.f.usb.sleptMs;
+        s.tick(1000);
+        assert(s.m.supply.pump.reserved && !s.m.pumpWant.session);
+        s.run(4000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
+        // Same hint arriving after an idle SVOOC open declines must not re-withdraw PPS.
+        Sim d; d.pps(5000); d.f.pump.ready = true; d.f.usb.voocHintAt = d.now;
+        d.tick(1000); assert(d.m.pumpWant.session && d.m.pumpWant.kind == PumpWant::Svooc);
+        d.f.pump.end = PumpStatus::Declined; d.tick(1000); d.tick(1000);
+        assert(d.m.pumpWant.session && d.m.pumpWant.kind == PumpWant::Pps);
+        d.f.pump.delivering = true; d.run(120000, 1000);
+        assert(d.m.pumpWant.session && d.m.pumpWant.kind == PumpWant::Pps && !d.m.supply.pump.reserved);
+    }
+    { // Late PD_SVOOC while Fixed9 is running (e.g. after PPS exhausted) leaves 9 V cleanly, probes SUPERVOOC once, and returns to Fixed9 on decline.
+        Sim s; s.pps(5000); s.f.pump.ready = true; s.f.pump.exhausted = true;
+        s.raise();
+        assert(s.m.supply.path == Supply::Fixed9);
+        s.f.usb.voocHintAt = s.now + s.f.usb.sleptMs;
+        s.tick(1000);
+        assert(s.m.supply.pump.reserved && s.m.supply.path == Supply::Base);
+        s.f.usb.vbusUV = 5000000;
+        s.run(4000, 1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc);
+        s.f.pump.end = PumpStatus::Declined; s.tick(1000); s.f.usb.vbusUV = 9000000;
+        s.run(6000, 1000);
+        assert(s.m.supply.path == Supply::Fixed9 && !s.m.supply.pump.reserved);
+        // Past the 30 s SUPERVOOC backoff, the consumed hint must not pull Fixed9 down again.
+        s.run(60000, 1000);
+        assert(s.m.supply.path == Supply::Fixed9 && !s.m.supply.pump.reserved);
+    }
+    { // Local OPD2413 curve refinement: 56-75% SOC at 28.0-34.9 C starts at 3500 mA with stock 1000 mA tail.
+        assert(envelope::entry(66, 279, 4100)->ma == 3000);
+        assert(envelope::entry(66, 280, 4100)->ma == 3500);
+        assert(envelope::entry(66, 349, 4100)->ma == 3500);
+        assert(envelope::entry(66, 320, 4540)->ma == 1000);
+        assert(envelope::entry(66, 440, 4100)->ma == 1000);
+        assert(envelope::entry(76, 320, 4100)->ma == 2900);
+        assert(envelope::cellCv(320) == 4550 && envelope::cellCv(440) == 4130);
     }
     { // The port as a USB source (qcom_battmgr_otg_init/otg_worker): source detection once, the boost only on the
       // firmware's request and after charging stood down, the current limit first, off at once when the sink leaves.
@@ -824,10 +1015,50 @@ int main() {
         assert(s.find(Icl, Supply::releaseUA, at) >= 0 && !s.m.supply.suspended);
         assert(s.find(Pdo, 9000, at) > s.find(Icl, Supply::releaseUA, at));
     }
-    UsbcPanState pan = {1, 0, 0, 0}; uint8_t wire[32] = {};
-    assert(usbc_pan_next(&pan, wire) == 24);
-    pbat_put32(wire, USBC_PAN_OWNER); pbat_put32(wire + 4, 2); pbat_put32(wire + 8, 0x16);
-    assert(usbc_pan_receive(&pan, wire, 32) == UsbcPanNotified);
+    UsbcPanState pan{};
+    pan.enable = true;
+    uint8_t wire[32] = {};
+    pbat_put32(wire, USBC_PAN_OWNER);
+    auto notify = [&](uint8_t port) {
+        pbat_put32(wire + 4, 2);
+        pbat_put32(wire + 8, 0xff010016);
+        wire[12] = port;
+        assert(usbc_pan_receive(&pan, wire, sizeof wire) == UsbcPanNotified);
+    };
+    auto reply = [&] {
+        pbat_put32(wire + 4, 1);
+        pbat_put32(wire + 8, 0x15);
+        assert(usbc_pan_receive(&pan, wire, 12) == UsbcPanIgnored);
+    };
+    auto expect = [&](unsigned op, unsigned port, int error = 0) {
+        unsigned calls = 0;
+        usbc_pan_send(&pan, [&](const uint8_t *b, unsigned n) {
+            ++calls;
+            assert(n == 24 && usbc_pan_read(b) == USBC_PAN_OWNER);
+            assert(usbc_pan_read(b+4) == 1 && usbc_pan_read(b+8) == 0x15);
+            assert(usbc_pan_read(b+12) == op && usbc_pan_read(b+16) == port && !usbc_pan_read(b+20));
+            return error;
+        });
+        assert(calls == unsigned(op != 0));
+    };
+    expect(0x10, 0, -1);
+    expect(0x10, 0);
+    notify(0); notify(0); notify(1);
+    expect(0, 0);
+    reply();
+    expect(0x11, 0, -1);
+    expect(0x11, 0);
+    notify(2);
+    expect(0, 0);
+    for (unsigned port : {0, 1, 2}) { reply(); expect(0x11, port); }
+    for (unsigned i = 0; i < kPowerInboxSlots + 2; ++i) notify(i % 3);
+    assert(pan.dropped == 2);
+    for (unsigned i = 0; i < kPowerInboxSlots; ++i) { reply(); expect(0x11, i % 3); }
+    reply();
+    expect(0, 0);
+    notify(2);
+    pan = {};
+    expect(0, 0);
     puts("PASS: source paths, 9 V fallback and backoff, cell supervision, warm full, hold, refused and lost writes, readback, transport and removal, "
          "pump sessions, retries, protections, buck tail, source reset, guessed sources, close and open timeouts, stale reports, "
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "

@@ -273,8 +273,8 @@ int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *
  * ARC data <= 0xff, VRM data < 0x2000, BCM data with bits 31 and 28 clear. */
 int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
     uint32_t wait_mask, Sm8750RpmhResult *result);
-/* Query one validated cmd-db resource's current DRV-2 vote. Only the transport
- * registers are written. *data receives CMD_RESP_DATA on success. */
+/* Query one validated cmd-db resource's current DRV-2 vote. Reads leave DATA and WAIT
+ * untouched and require a fresh IRQ. *data receives CMD_RESP_DATA on success. */
 int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data, Sm8750RpmhResult *result);
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result);
 

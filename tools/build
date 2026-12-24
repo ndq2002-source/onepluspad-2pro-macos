@@ -266,7 +266,9 @@ def usb_version():
     for root in (REPO / 'drivers/soc/usb', REPO / 'drivers/soc/power/Sm8750Power'):
         for path in (p for p in sources(root) if 'tests' not in p.relative_to(root).parts):
             state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
-    for path in (REPO / 'drivers/soc/power/UsbcWake.h', REPO / 'drivers/soc/bluetooth/BtRpmh.h',
+    for path in (REPO / 'drivers/soc/dp/DpCombo.h', REPO / 'drivers/soc/dp/DpRoute.h',
+                 REPO / 'drivers/soc/dp/DpPort.h', REPO / 'drivers/soc/dp/DpHw.h', REPO / 'drivers/soc/dp/Wcd9390.h',
+                 REPO / 'drivers/soc/power/UsbcWake.h', REPO / 'drivers/soc/bluetooth/BtRpmh.h',
                  REPO / 'drivers/soc/wifi/board-header.py'):
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -291,6 +293,9 @@ def backlight_version():
     state.update(display_abi_version().encode())
     folder = REPO / 'drivers/board/erhai/backlight'
     files = [p for p in sources(folder) if p.suffix in ('.cpp', '.h', '.py', '.xml', '.json')]
+    files += [REPO / 'drivers/soc/dp' / name for name in (
+        'DpHotplug.h', 'DpExternalModes.h', 'DpSource.h', 'Sm8750DpVideo.h', 'DpStream.h', 'DpLinkTrain.h',
+        'DpQmpPhy.h', 'DpPort.h', 'DpEdid.h', 'DpCta.inc', 'DpHw.h', 'Wcd9390.h')]
     display_root = REPO / 'drivers/soc/display'
     files += [p for p in sources(display_root) if 'tests' not in p.relative_to(display_root).parts]
     files += [REPO / 'userland/gop-shot/GopShot.h', REPO / 'boards/erhai/gop.toml',
@@ -408,7 +413,7 @@ def bluetooth_version():
 
 
 def extra_version(name):
-    # Each extra driver hashes only the board.toml section it reads: torch and dp read none at compile time;
+    # Each extra driver hashes only the board.toml section it reads: torch reads none at compile time;
     # camera reads [camera] only (drivers/soc/camera/board-header.py).
     state = hashlib.sha256(audio_tools()['compiler_inputs'](name))
     files = []
@@ -416,8 +421,19 @@ def extra_version(name):
         cam_cfg = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
         files += [REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
-    else:
-        pass
+    elif name == 'dp':
+        soc = REPO / 'drivers/soc'
+        board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
+        display = board['display']
+        state.update(json.dumps([board['power']['ucsi_connector'], display['panel'], display['hidpi']],
+                                sort_keys=True).encode())
+        files += [REPO / 'boards/erhai/gop.toml']
+        files += [soc / rel for rel in (
+            'dp/DpCta.inc', 'display/dpu/board-header.py', 'power/pump/ErhaiUsbss.h',
+            'usb/host/Sm8750UsbHost/UsbQmpHw.h', 'usb/Sm8750Dwc3/UsbHandoff.h', 'usb/Sm8750Dwc3/Sm8750UsbHw.h',
+            'gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.h')]
+        files += [p for p in sources(soc / 'display/Sm8750Dpu', recursive=False)
+                  if p.suffix == '.h' or p.name == 'Sm8750DpScanout.cpp']
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
         files += [p for p in sources(root) if p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl')]
     for path in files:
@@ -1165,7 +1181,7 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
         args = (f'sheng-smp=1 pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} '
-                'vm_compressor=4 '
+                'vm_compressor=4 kern.compressor_pool_multiplier=3 '
                 'sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 sm8750-gpu=2 '
                 'panic_on_crash_disabled=1')

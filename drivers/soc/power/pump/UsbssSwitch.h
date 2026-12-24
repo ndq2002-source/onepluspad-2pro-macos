@@ -37,7 +37,7 @@ constexpr uint32_t kSwitchOnDelayUs = 15;
 constexpr int kErrBusy = -16;
 constexpr int kErrNoDev = -19;
 constexpr int kErrInval = -22;
-constexpr int kErrTimedOut = -110;
+constexpr int kErrIo = -5;
 
 struct UsbssIo {
     void *ctx;
@@ -73,6 +73,15 @@ inline int routeDpdm(const UsbssIo &io, bool pump)
     if (!ret) ret = io.write(io.ctx, kSwitchSelect0, pump ? kSelectPump : kSelectSoc);
     if (!ret) ret = io.write(io.ctx, kSwitchEnable, kSwitchDpdmOn);
     if (!ret) ret = io.write(io.ctx, kUsbSsCntl, kUsbSsUsbModeFull);
+    if (ret || !pump) return ret;
+    // Only arm after the switch confirms both legs. The caller restores
+    // the SoC route on error. WCD939x USB_SS_CNTL bits 4:0 include standby.
+    uint8_t selection = 0, mode = 0;
+    ret = io.read(io.ctx, kSwitchEnable, &enable);
+    if (!ret) ret = io.read(io.ctx, kSwitchSelect0, &selection);
+    if (!ret) ret = io.read(io.ctx, kUsbSsCntl, &mode);
+    if (!ret && (enable != kSwitchDpdmOn || !isPumpRouted(enable, selection) ||
+                 (mode & 0x1f) != kUsbSsUsbModeFull)) return kErrIo;
     return ret;
 }
 
@@ -91,7 +100,7 @@ inline void rollbackToSocUsb(const UsbssIo &io)
 
 // wcd939x_usbss_switch_update: switches WCD939x-USBSS between normal USB and DP Alt-Mode.
 // Refuses switching with -EBUSY while SUPERVOOC holds D+/D- on the charge pump.
-inline int applyDpMode(const UsbssIo &io, bool dp, bool usb, uint8_t orientation, bool supervoocActive)
+inline int applyDpMode(const UsbssIo &io, bool dp, bool usb, uint8_t orientation, bool supervoocActive, bool *touched = nullptr)
 {
     if (orientation > 1) return kErrInval;
 
@@ -102,16 +111,32 @@ inline int applyDpMode(const UsbssIo &io, bool dp, bool usb, uint8_t orientation
     if (ret) return ret;
 
     const bool pumpHolds = supervoocActive || isPumpRouted(enable, select0);
-    if (pumpHolds && (dp || !(enable & kSwitchDpAux))) return kErrBusy;
+    if (pumpHolds) return kErrBusy;
 
     const uint8_t nextSelect = uint8_t((usb ? kSelectSoc : 0) |
                                        (dp ? (orientation ? kSelectSbuReverse : kSelectSbuNormal) : 0));
     const uint8_t nextEnable = uint8_t(kSwitchDeviceEnable |
                                        (usb ? kSwitchDpdmMask : 0) |
                                        (dp ? kSwitchDpAux : 0));
+    // A previously programmed orientation alone does not establish that the
+    // AUX path is still enabled after a power transition.
+    auto verify = [&]() -> int {
+        uint8_t value;
+        auto check = [&](uint16_t reg, uint8_t mask, uint8_t expected) {
+            const int error = io.read(io.ctx, reg, &value);
+            return error ? error : ((value & mask) == expected ? 0 : kErrIo);
+        };
+        int err = check(kSwitchEnable, 0xff, nextEnable);
+        if (!err) err = check(kSwitchSelect0, 0xff, nextSelect);
+        if (!err) err = check(kUsbSsCntl, kUsbSsModeMask, kUsbSsModeUsb);
+        if (!err && dp) err = check(kRegDpCtrl1, 0x07, 0x05);
+        if (!err && dp) err = check(kRegDpCtrl0, 0xe0, 0xe0);
+        return err;
+    };
     // Short-circuit unchanged notifications (e.g. HPD pulses or UCSI status polls) without opening live switches.
-    if (enable == nextEnable && select0 == nextSelect) return 0;
+    if (enable == nextEnable && select0 == nextSelect) return verify();
 
+    if (touched) *touched = true;
     ret = io.write(io.ctx, kSwitchEnable, kSwitchDeviceEnable);
     if (ret) return ret;
 
@@ -138,7 +163,24 @@ inline int applyDpMode(const UsbssIo &io, bool dp, bool usb, uint8_t orientation
     if ((ret = io.write(io.ctx, kSwitchSelect0, nextSelect))) return fail(ret);
     if ((ret = io.write(io.ctx, kSwitchEnable, nextEnable))) return fail(ret);
     io.delayUs(io.ctx, kSwitchOnDelayUs);
-    return 0;
+    ret = verify();
+    return ret ? fail(ret) : 0;
 }
+
+// Only the pump thread touches this state. A failed first read, an unstarted
+// request or a charging refusal must never grant authority to reset USB.
+struct SbuOwner {
+    bool restoreNeeded = false;
+
+    int apply(const UsbssIo &io, bool dp, uint8_t orientation, bool charging)
+    {
+        if (!dp && !restoreNeeded) return 0;
+        bool touched = false;
+        const int err = applyDpMode(io, dp, true, orientation, charging, &touched);
+        if (!err) restoreNeeded = dp;
+        else if (touched) restoreNeeded = true;
+        return err;
+    }
+};
 
 }  // namespace erhaipump::usbss

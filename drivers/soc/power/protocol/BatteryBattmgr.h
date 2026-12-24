@@ -67,6 +67,7 @@ enum {
 /* Notifications of the OPLUS firmware (the 'what' word): a sink is on the port and wants VBUS, or it is gone. */
 #define PBM_NOTIFY_OTG_ENABLE 0x50u
 #define PBM_NOTIFY_OTG_DISABLE 0x51u
+#define PBM_NOTIFY_PD_SVOOC 0x56u   /* Pad 2 Pro cc463675 oplus_hal_adsp.h:90, BC_PD_SVOOC */
 
 /* The fields a refresh reads, in order (at most 64: valid has a bit per field). */
 enum {

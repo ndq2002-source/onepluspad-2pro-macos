@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[stream]
+repository = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+path = "package/PianoDp/DpStream.h"
+sha256 = "d5d022734617a7cdfc766c7aa2cb40ac3d641451ed4bef43566bb9533334ca4b"
+license = "GPL-2.0-or-later"
+
+[scanout]
+repository = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "GPL-2.0-or-later"
+[scanout.sha256]
+"package/PianoDpu/DpuClockRead.h" = "5d58dbfa4433374365a3aef387acfa8843ae5875d9f5b074ea247df0fbaa5d20"
+"package/PianoDpu/DpuDpKernel.cpp" = "7cab133fe8776cba879634c4f4d625c9340f47b18cef8c084ab06daed7c87133"
+"package/PianoDpu/DpuFlip.cpp" = "4d6fad533fa7250d4252c251a94d40593f6a2df7590ddd9dd67feff1f7810b72"
+"package/PianoDpu/DpuDpScanout.h" = "1adeba45d98042ee3df632bdcf292ad89c62168e665d95ccbe38bea87cb62220"
+"package/PianoDpu/DpuDpScanout.cpp" = "ee769f0ba477b0d01cd88d3ce9484c77d3ab1f614b7bfebddea41a00d24dd632"
+"package/PianoDpu/DpuBandwidth.h" = "fc0ed5ea235bfd7dc841c2dc8f2fa3e6732145c7ad9b799f6288ebdf2e8cfefb"
+"package/PianoDpu/DpuDpDma.h" = "ed2b0157320c74ebae0fecb4f0d4ba661d720d293b322c7a53e5a3bf7de2c98d"
+"package/PianoDpu/DpuOverlayPlan.h" = "454a721efb7fef6fdf4e58d3271eabe08e50e59f9eaa4e1eeda76b923d52b418"
+"package/include/PianoDpDisplay.h" = "c19d4583f7241dc7b2dc337f30477b4c6d8a1190ba71a96a3f6eac4c77102d6b"
+"package/PianoDpu/tests/dpu_dp_scanout_host.cpp" = "619fc8a4e268773690a603e3369fedf33fb40230373c08caa6ef9787f993c1bd"
+"package/PianoDpu/tests/dpu_dp_smmu_host.cpp" = "e8aa665d1cbf22d88e15086f4806872ba15ad83d117642e528db0e18d64c1748"
+
+[usb3]
+repository = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+path = "package/PianoUsbHost/UsbHostHw.h"
+sha256 = "1038d3dc47107e9a1d710971f4abc47b38dbe68c4845a6754f19fa8af8d70a94"
+license = "GPL-2.0-or-later"
+
+[edid]
+repository = "https://github.com/yzddmr6/linux-sm8750"
+commit = "e87020348141086978e542fcd9661fbf4359e82a"
+path = "drivers/gpu/drm/drm_edid.c"
+sha256 = "85dbe1d5f088949a97c4e07fb484df17527ef971ab2431053595ebb42dbd4552"
+license = "MIT"

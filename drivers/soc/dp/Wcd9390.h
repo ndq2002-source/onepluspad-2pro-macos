@@ -6,6 +6,12 @@
 #pragma once
 #include <stdint.h>
 namespace sm8750dp {
+constexpr uint8_t wcdEnable(bool dp, bool usb2) {
+    return uint8_t(0x80 | (usb2 ? 0x18 : 0) | (dp ? 0x60 : 0));
+}
+constexpr uint8_t wcdSelect(bool dp, bool usb2, unsigned orientation) {
+    return uint8_t((usb2 ? 0x14 : 0) | (dp ? orientation ? 0x80 : 0x40 : 0));
+}
 struct WcdRegister { uint16_t address; uint8_t mask, value; };
 struct WcdPlan { WcdRegister registers[16]; unsigned count; bool valid; };
 inline WcdPlan wcdPlan(bool dp, bool usb, unsigned orientation) {
@@ -26,8 +32,8 @@ inline WcdPlan wcdPlan(bool dp, bool usb, unsigned orientation) {
         p.registers[p.count++] = {0x81, 0x07, 5};
         p.registers[p.count++] = {0x80, 0xe0, 0xe0};
     }
-    p.registers[p.count++] = {0x404, 0xff, uint8_t((usb ? 0x14 : 0) | (dp ? orientation ? 0x80 : 0x40 : 0))};
-    p.registers[p.count++] = {0x403, 0xff, uint8_t(0x80 | (usb ? 0x18 : 0) | (dp ? 0x60 : 0))};
+    p.registers[p.count++] = {0x404, 0xff, wcdSelect(dp, usb, orientation)};
+    p.registers[p.count++] = {0x403, 0xff, wcdEnable(dp, usb)};
     return p;
 }
 // Read callback accepts logical paged register addresses. No device writes here.

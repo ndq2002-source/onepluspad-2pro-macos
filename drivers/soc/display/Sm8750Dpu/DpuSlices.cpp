@@ -1188,7 +1188,8 @@ void coldSleep(unsigned seq)
 {
   gColdOff = gColdSleepVote = false;
   const unsigned depth = __atomic_load_n(&gColdDepth, __ATOMIC_RELAXED);
-  if (!depth) return;
+  // DP0 needs MDSS through IRQ withdrawal, including AUX shutdown.
+  if (!depth || flipDpActive()) return;
   const char *why = "";
   if (!cold::capture(gColdIo, depth, *gColdSnap, &why)) {
     const cold::Snapshot &s = *gColdSnap;
@@ -1204,9 +1205,11 @@ void coldSleep(unsigned seq)
     }
     return;
   }
+  flipColdBegin();
   const cold::Report off = cold::powerOff(gColdIo, *gColdSnap);
   if (!off.ok) {
     const cold::Report undo = cold::powerOn(gColdIo, *gColdSnap, off.reached);
+    if (undo.ok) flipColdEnd();
     note("cold #%u: off FAILED at %s (%s; DCS %02x: %s, %u stores): undone from depth %u %s in %llu ms%s%s; cold off for this boot",
          seq, off.step, off.failed, off.lastDcs, off.dcsWhy, off.stores, off.reached, undo.ok ? "ok" : "FAILED",
          (unsigned long long)(undo.us / 1000), undo.ok ? "" : " at ", undo.ok ? "" : undo.failed);
@@ -1370,14 +1373,17 @@ void sleepScanoutPostResume()
       auto *intf = gSleepIntf ? reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress()) : nullptr;
       if (!powered) {
         note("sleep scanout: resume skipped: the display is not powered");
-      } else if (intf) {
-        const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
-        const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
-        beforeScanout();
-        const auto out = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gSleepState);
-        note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
-        if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
-      } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
+      } else {
+        flipColdEnd();
+        if (intf) {
+          const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
+          const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+          beforeScanout();
+          const auto out = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gSleepState);
+          note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
+          if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
+        } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
+      }
       flipPanelEnd(!powered);
     }
     gSleepScanoutStopped = gSleepState.stopped;

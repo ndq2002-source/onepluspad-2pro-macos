@@ -26,6 +26,14 @@
       "IOMatchCategory": "ErhaiTouch",
       "IOResourceMatch": "IOConsoleUsersSeed"
     },
+    "ErhaiWheelHIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 21591,
+      "IOProbeScore": 3000
+    },
     "ErhaiStylusHIDEventDriver": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",

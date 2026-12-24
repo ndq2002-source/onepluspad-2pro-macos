@@ -71,6 +71,7 @@ struct Gauge {
 };
 
 struct Input {
+    uint64_t voocHintAt = 0;
     PumpWant want;                  // want.online starts the connector monitor, want.attachment detaches on a change
     Gauge gauge;
     uint64_t irqPendingSinceMs = 0; // a falling edge seen and not yet passed to irq(), 0 none
@@ -93,11 +94,17 @@ public:
 
     // Telemetry.
     const char *lastExit = nullptr;
+    unsigned voocReadErrors = 0;
+    uint8_t voocFirstFlags = 0, voocLastFlags = 0;
+    unsigned voocArms = 0, voocIrqs = 0, hintRetries = 0;
+    int routeResult = 0;
     // PPS: the last enable the primary did not start switching on, or the start or hold failure that ended a
     // session, with VBUS - 2 VBAT and IBUS at the primary in that poll and the request then.
     const char *lastRetry = nullptr;
     int rearmDiffMv = 0, rearmIbusMa = 0;
     unsigned rearmSetMv = 0;
+    int rearmGaugeMv = 0, rearmPumpMv = 0;
+    unsigned adcRestores = 0;
     unsigned exits = 0, rehandshakes = 0, rxErrors = 0, txErrors = 0, missedAsks = 0;
     int model() const { return modelReceived_ ? modelVer_ : -1; }
     // The adapter's rated watts: a SUPERVOOC model's rating once its model id arrived, a PPS session's APDO maximum
@@ -107,6 +114,10 @@ public:
         return modelReceived_ ? adapterRating(modelVer_) : 0;
     }
     unsigned requestCode() const { return serialRequest_; }
+    // A stopped secondary no longer updates its ADC. Only count a verified sharing sample.
+    int secondaryMa(int cached) const {
+        return kind_ == PumpWant::Pps ? (ppsRunning() && pps_.engaged ? pps_.sharedMa : 0) : cached;
+    }
     PumpWant::Kind kind() const { return kind_; }
 
     // The range checks of sc8547a_probe on the device tree values (L3962-3973).
@@ -152,6 +163,10 @@ public:
         if (in.want.attachment != attachment_) {
             if (detached()) return output();
             attachment_ = in.want.attachment;
+            voocArms = voocIrqs = hintRetries = voocReadErrors = 0;
+            voocFirstFlags = voocLastFlags = 0;
+            routeResult = 0;
+            lastExit = lastRetry = nullptr;
         }
         // The source's own reset ends the attachment too, still online: its retries count on.
         if (!in.want.online) {
@@ -294,7 +309,7 @@ private:
     static constexpr int kPpsVbusSoftMv = 11000;       // the vendor's software VBUS threshold (vbus_ov_thr), below it
     // The request ceiling, min(APDO maximum, this): the stock third-party ceiling, oplus,target_vbus_mv (11 V in
     // the stock device tree) less CP_MAX_VOLT_DELTA (V3757, V3777). Linux keeps 9900 under its 10 V VBUS_OVP.
-    static constexpr int kPpsCeilingMv = 10500;
+    static constexpr int kPpsCeilingMv = erhaipower::kPpsCeilingMv;
     // PPS_START_CHECK_DELAY_MS and PPS_START_PDO_DELAY_MS (V2187-2188), PPS_MONITOR_TIME_MS (V48): a start step is
     // judged this long after its request was acknowledged (stock: after the request went out), the enable this long
     // after it; the ramp and the hold run at this period (PPS_CURR_CHANGE_UPDATE_DELAY, V4037).
@@ -369,6 +384,7 @@ private:
         uint16_t minMv = 0, maxMv = 0, limitMa = 0;   // the source the session was opened for
         int capMv = 0;                                 // the request ceiling
         unsigned setMv = 0, setMa = 0;                 // the request: set_volt_mv, set_curr_ma
+        int sharedMa = 0;
         unsigned sourceMa = 0, cellMa = 0, targetMa = 0, pumpLimitMa = 0;
         bool held = false;                             // adc_held, pps_adc_hold
         bool engaged = false, slaveEngaged = false;    // pps_cp_engaged, pps_slave_engaged
@@ -376,6 +392,7 @@ private:
         bool carrying = false;                         // the pumps measured kPpsMinIbusMa since this engage
         bool buckOff = false, buckAcked = false;       // the buck suspended from the open; the model acknowledged it
         bool ovpQuiet = false;                         // a leg was switched off since the last fault read
+        bool adcRestored = false;
         bool rose = false;                             // VBUS was above kPpsStartMv in this session
         unsigned highBus = 0, lowCount = 0, overCount = 0, startRetries = 0, slaveFailures = 0;
         bool acked = false;                            // the request was seen acknowledged, first at ackedAt
@@ -418,7 +435,7 @@ private:
 
     // VOOC protocol engine.
     bool started_ = false, enable_ = false, deliver_ = false, curveSent_ = false, allowSent_ = false;
-    bool buckReady_ = false, cpEnabled_ = false, hwProfileSet_ = false, armed_ = false;
+    bool buckReady_ = false, cpEnabled_ = false, armed_ = false;
     uint64_t allowDeadline_ = 0;
     // The source takes a session's first request as its ceiling. One that then stayed above a lower request gets no
     // ceiling above what the cell may draw at once.
@@ -1008,8 +1025,8 @@ private:
             break;
         default: writeMesgMask(kTx0Bit5, tx_[0], 1); break;
         }
-        // CHG_EN is a single write here; the profile was applied at arm time.
-        if (vbusStatus_ == VbusNormal && deliver_ && hwProfileSet_ && !cpEnabled_) {
+        // CHG_EN is a single write here; both profiles were applied before entering Deliver.
+        if (vbusStatus_ == VbusNormal && deliver_ && !cpEnabled_) {
             if (write8(chip_[0], sc8547a::kModeWatchdog, sc8547a::kSvoocWatchdog) || setChgEnable(chip_[0], true)) return;
             cpEnabled_ = true;
         }
@@ -1117,10 +1134,17 @@ private:
     }
     // One frame. Returns true when the interrupt was a frame or a TX completion.
     bool voocphyIsr(uint64_t arrived) {
+        ++voocIrqs;
         uint16_t word;
-        if (read16(chip_[0], sc8547a::kRxBuffer, &word)) return false;
+        if (read16(chip_[0], sc8547a::kRxBuffer, &word)) {
+            ++voocReadErrors;
+            return false;
+        }
         rx_ = uint8_t(word & 0xff);
         flag_ = uint8_t(word >> 8);
+        // REG_2F can be zero. Preserve the first successful sample across PHY resets.
+        if (voocIrqs - voocReadErrors == 1) voocFirstFlags = flag_;
+        voocLastFlags = flag_;
         if (flag_ & kTxDataWrFail) {
             txErrors++;
             if (requestPending_ || preAskCmd_ == kAskCurrentLevel) {
@@ -1326,7 +1350,6 @@ private:
         slaveCheckPending_ = slaveTrouble_ = false;
         legOverCount_ = 0;
         nextLegCheck_ = now_;
-        hwProfileSet_ = false;
         vbusStatus_ = VbusLow;
     }
     // D+/D- to the pump, then arm the PHY (sc8547_vooc_arm_hw).
@@ -1334,10 +1357,14 @@ private:
         Chip &m = chip_[0];
         quiesced_ = false;
         voocResetState();
-        int ret = hw_.routeDpdm(hw_.ctx, true);
+        ++voocArms;
+        routeResult = hw_.routeDpdm(hw_.ctx, true);
+        int ret = routeResult;
         if (!ret) ret = initVooc();
-        if (!ret) ret = svoocHwSetting();
-        if (!ret) ret = slaveHwSetting();
+        // OnePlus oplus_apvphy_switch_chg_mode sends the handshake before
+        // applying either delivery profile. Keep REG1B live for curve selection.
+        if (!ret) ret = setAdcEnable(m, true);
+        if (!ret) ret = slaveReset();
         if (!ret) ret = write8(m, sc8547a::kVoocCtrl, 0x81);
         if (ret) {
             resetVoocphy(m);
@@ -1347,7 +1374,6 @@ private:
             serialEnd("phy-arm-failed");
             return;
         }
-        hwProfileSet_ = true;
     }
     void finishStop() {
         if (serialOff()) return;
@@ -1360,14 +1386,14 @@ private:
         resetVoocphy(chip_[0]);
         hw_.routeDpdm(hw_.ctx, false);
         setAdcEnable(chip_[0], true);
-        enable_ = deliver_ = cpEnabled_ = hwProfileSet_ = false;
+        enable_ = deliver_ = cpEnabled_ = false;
         state_ = Declined;
         serialEnd(why);
     }
     // End delivery. Without a confirmed stop the PHY and D+/D- wait for the fence end (finishStop) or the close.
     void autoFinish(const char *why) {
         finishStop();
-        enable_ = deliver_ = cpEnabled_ = hwProfileSet_ = false;
+        enable_ = deliver_ = cpEnabled_ = false;
         state_ = Done;
         serialEnd(why);
     }
@@ -1398,21 +1424,25 @@ private:
         state_ = Identify;
         identifyDeadline_ = now_ + kIdentifyMs;
     }
-    // A slow adapter: re-arm the identify window only after PHY activity.
-    bool autoIdentifyRetry() {
+    // A dedicated PD charger can be silent on its first window. Use a
+    // new ADSP sample only for re-arming, never as a serial response.
+    bool autoIdentifyRetry(uint64_t hintAt) {
         if (identRetries_ >= kIdentifyRetries) return false;
-        if (!responded_ && !sawAny_) return false;
+        if (!responded_ && !sawAny_) {
+            if (hintAt <= identifyDeadline_ - kIdentifyMs || hintAt > now_) return false;
+            ++hintRetries;
+        }
         identRetries_++;
         voocArmHw();
-        if (state_ == Done) return false;
+        if (state_ == Done) return true;
         state_ = Identify;
         identifyDeadline_ = now_ + kIdentifyMs;
         return true;
     }
-    void autoIdentifyTick(int gret, int soc, int temp, int cellMv) {
+    void autoIdentifyTick(uint64_t hintAt, int gret, int soc, int temp, int cellMv) {
         if (!checkOk_ || !modelReceived_) {
             if (now_ < identifyDeadline_) return;
-            if (autoIdentifyRetry()) return;
+            if (autoIdentifyRetry(hintAt)) return;
             autoDecline("no-vooc-response");
             return;
         }
@@ -1431,9 +1461,9 @@ private:
             autoDecline("outside-cell-curve");
             return;
         }
-        if (!hwProfileSet_) {
-            svoocHwSetting();
-            hwProfileSet_ = true;
+        if (svoocHwSetting() || slaveHwSetting()) {
+            autoDecline("vooc-profile-failed");
+            return;
         }
         enable_ = deliver_ = true;
         state_ = Deliver;
@@ -1525,7 +1555,7 @@ private:
             armed_ = true;
             identifyDeadline_ = now_ + kIdentifyMs;
         }
-        if (armed_ && state_ == Identify) autoIdentifyTick(gret, gsoc, gtemp, gvbat);
+        if (armed_ && state_ == Identify) autoIdentifyTick(in.voocHintAt, gret, gsoc, gtemp, gvbat);
         if (state_ == Deliver) deliverTick(in, gret, gsoc, gtemp, gvbat, ibat, vbus);
     }
     // The delivery backstop: feed, hard-stop on a fault or over-limit reading, judge full, keep the pair sharing.
@@ -1737,6 +1767,7 @@ private:
         pps_.setMv = kPpsTargetMv;
         pps_.setMa = umin(kPpsStartMa, pps_.targetMa);
         pps_.buckOff = true;
+        exhausted_ = false;
         state_ = PpsWait;
         started_ = true;
         return PumpStatus::Idle;
@@ -1792,6 +1823,25 @@ private:
             ppsExit("source-or-battery-unavailable", Done);
             return;
         }
+        // CpInit runs after the ADC hold. Check ADC_EN (SC8547 REG11,
+        // oplus_hal_sc8547a.c:841-856) before relying on a start sample.
+        // Never walk on a disabled converter or reuse a pre-enable reading.
+        if (!pps_.engaged) {
+            uint8_t control;
+            if (read8(chip_[0], sc8547a::kAdcCtrl, &control)) {
+                ppsExit("pump-adc-io", Done);
+                return;
+            }
+            if (!(control & 0x80)) {
+                if (pps_.adcRestored || setAdcEnable(chip_[0], true)) {
+                    ppsExit("pump-adc-disabled", Done);
+                    return;
+                }
+                pps_.adcRestored = true;
+                adcRestores++;
+                return;
+            }
+        }
         const int vbus = getVbus(chip_[0]);
         if (vbus < 0) {
             ppsExit("pump-adc-io", Done);
@@ -1836,13 +1886,13 @@ private:
             ppsExit("request-range", Done);
             return;
         }
-        const int rc = ppsCpStep(applied);
+        const int rc = ppsCpStep(applied, vbus);
         if (rc == kENODATA) {
             ppsExit("cell-taper-complete", Done, true);
         } else if (rc == kETIMEDOUT && !pps_.rose) {
             ppsExit("vbus-not-rising", Declined);
         } else if (rc == kETIMEDOUT) {
-            // erhai_pps.c exhausted_apdo: no session again with these capabilities in this attachment.
+            // Keep the failed capabilities until detach, a new grant or a model-authorised retry.
             exhausted_ = true;
             exhaustedSig_[0] = pps_.minMv;
             exhaustedSig_[1] = pps_.maxMv;
@@ -1862,12 +1912,12 @@ private:
     // the check that the primary switches, kPpsPollMs after the enable (V2256-2315); then feed, share, ramp the
     // current with the voltage held (V3767-3771, V4040-4094) and servo the voltage on the pumps' IBUS (V3783-3858).
     // The stock start has no time limit; it fails on its counts, and its hold on the under-current count.
-    int ppsCpStep(bool applied) {
+    int ppsCpStep(bool applied, int cvbus) {
         Chip &m = chip_[0];
         unsigned target = pps_.targetMa;
-        const int cvbus = getVbus(m), cvbat = getVbat(m);
+        const int cvbat = getVbat(m);
         int cibus = getIbus(m);
-        if (cvbus < 0 || cvbat < 0 || cibus < 0) return kEIO;
+        if (cvbat < 0 || cibus < 0) return kEIO;
         if (cvbat >= kCpOvpCeilingMv) return kERANGE;
         if (cvbat < kPpsVbatMinMv || cvbus < kPpsCollapseMv) return kERANGE;
         const int diff = cvbus - cvbat * 2;
@@ -1906,6 +1956,8 @@ private:
             if (pps_.setMa > target && request(int(pps_.setMv), target)) return kERANGE;
             const int leg = imax(cibus, slaveMa);
             if (leg > int(kPpsLegMa)) target = umin(target, unsigned(imax(0, cibus + slaveMa - 500)));
+            pps_.targetMa = target;
+            pps_.sharedMa = slaveMa;
             cibus += slaveMa;
             if (cibus >= kPpsMinIbusMa) pps_.carrying = true;
             pps_.fedAt = now_;
@@ -1983,6 +2035,8 @@ private:
         rearmDiffMv = vbus - 2 * vbat;
         rearmIbusMa = ibus;
         rearmSetMv = pps_.setMv;
+        rearmPumpMv = vbat;
+        rearmGaugeMv = pps_.vbat;
     }
     // pps_exit for the pump side: the session ends with end; the pumps stop now or after the fence.
     void ppsExit(const char *why, State end, bool tail = false) {
@@ -2043,6 +2097,7 @@ private:
         int ret = svoocHwSetting();
         if (!ret) ret = write8(m, sc8547a::kModeWatchdog, kPpsWatchdog);
         if (!ret) {
+            pps_.sharedMa = 0;
             pps_.engaged = true;   // an enable with a lost acknowledgement may have switched
             pps_.started = pps_.carrying = false;
             ret = setChgEnable(m, true);

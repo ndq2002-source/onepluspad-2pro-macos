@@ -8,6 +8,7 @@
 namespace erhaipower {
 // What the pump thread gets back on each sync.
 struct PumpFeed {
+    uint64_t voocHintAt;        // arrival time of a qualifying ADSP hint, zero if absent
     PumpWant want;              // the model's last decision
     bool gaugeKnown;            // the four gauge values are valid
     int32_t soc;                // %, the battery manager's hundredths truncated

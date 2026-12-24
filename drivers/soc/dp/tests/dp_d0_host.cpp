@@ -4,6 +4,7 @@
 // After generating that header in /tmp, the standalone build from this directory is:
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
 #include "DpHotplug.h"
+#include "Sm8750PixelBus.h"
 #include "DpQmpPhy.h"
 
 #include <algorithm>
@@ -122,6 +123,23 @@ static std::vector<uint8_t> multiBlockEdid()
 static void testEdidTimings()
 {
   EdidInfo info;
+  for (uint8_t revision : {3, 4}) {
+    for (uint8_t features : {0, 2}) {
+      auto base = baseBlock(k1080p60);
+      base[19] = revision;
+      base[20] = 0x80;
+      base[24] = features;
+      putDtd(base, 72, k1440p60);
+      seal(base.data());
+      CHECK(parseEdid(base.data(), base.size(), info) == Edid::Ok);
+      const auto table = buildDpExternalModes(info, {kDpHbr2Khz, 4}, DpPixelFormat::Rgb8);
+      CHECK(table.count == 2 && table.selected == (revision == 3 && !features ? 1u : 0u));
+      base[90 + 3] = 0xfd;
+      base[90 + 4] = 1;
+      seal(base.data());
+      CHECK(parseEdid(base.data(), base.size(), info) == (revision == 3 ? Edid::BadTiming : Edid::Ok));
+    }
+  }
   for (const auto &mode : {k1080p60, k1440p60, k4k60Rb}) {
     const auto block = baseBlock(mode);
     CHECK(parseEdid(block.data(), block.size(), info) == Edid::Ok);
@@ -129,6 +147,21 @@ static void testEdidTimings()
     CHECK(info.widthMm == 600 && info.heightMm == 340);
     CHECK(info.extensionCount == 0 && info.modeCount == 1);
     CHECK(sameTiming(info.modes[0].timing, mode));
+  }
+  for (unsigned serial : {1u, 2u}) {
+    auto block = baseBlock(k1080p60);
+    block[12] = uint8_t(serial);
+    block[13] = 0;
+    block[14] = 0;
+    block[15] = 0x81;
+    block[16] = 27;
+    block[17] = 34;
+    block[75] = 0xfc;
+    std::memcpy(block.data() + 77, "Monitor  \nXYZ", 13);
+    seal(block.data());
+    CHECK(parseEdid(block.data(), block.size(), info) == Edid::Ok);
+    CHECK(info.vendorCode == 0x5274 && info.serial == 0x81000000u + serial && info.week == 27 && info.year == 2024);
+    CHECK(!std::strcmp(info.name, "Monitor"));
   }
   for (const auto &size : {std::array{0, 0}, std::array{79, 0}, std::array{0, 79}}) {
     auto block = baseBlock(k1080p60);
@@ -160,7 +193,16 @@ static void testEdidTimings()
   for (size_t offset = 13; offset <= 103; offset += 18) putDtd(fullCta, offset, k4k30);
   seal(fullCta.data());
   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
-  CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
+  CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == 30);
+  // All supported VICs plus six DTDs in two blocks and five in the third.
+  Block extra{2, 3, 19, 0, 0x4e, 4, 19, 31, 32, 33, 34, 96, 99, 100, 101, 102, 103, 104, 106};
+  for (size_t offset = 19; offset <= 91; offset += 18) putDtd(extra, offset, k1080p60);
+  seal(extra.data());
+  const auto dense = wireEdid({fullBase, fullCta, extra, fullCta});
+  CHECK(parseEdid(dense.data(), dense.size(), info) == Edid::Ok && info.modeCount == 43);
+  const auto modes = buildDpExternalModes(info, {kDpHbr2Khz, 4}, DpPixelFormat::Rgb8);
+  CHECK(modes.count == 18 && modes.selected == 0 && modes.modes[0].horizontal.active == 1920);
+  CHECK(modes.modes[17].horizontal.active == 4096 && modes.modes[17].refresh16_16 == (60u << 16));
 
   for (const uint8_t revision : {1, 2, 3}) {
     Block cta{2, revision, 4};
@@ -206,7 +248,9 @@ static void testMalformedEdid()
     CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
   };
   mutate(1, 0x00, Edid::BadHeader);
-  mutate(19, 3, Edid::UnsupportedVersion);
+  mutate(19, 2, Edid::UnsupportedVersion);
+  mutate(19, 5, Edid::UnsupportedVersion);
+  mutate(18, 2, Edid::UnsupportedVersion);
   mutate(8, 0xff, Edid::BadManufacturer);
   mutate(126, 255, Edid::InvalidSize);
   mutate(126, 0, Edid::InvalidSize);
@@ -235,7 +279,14 @@ static void testMalformedEdid()
   mutate(cta + 2, 13, Edid::BadTiming); // offset inside the first DTD
   mutate(cta + 4, 0x3f, Edid::BadExtension); // DBC length crosses DTD boundary
   mutate(cta + 8, 0, Edid::BadExtension); // nonzero bytes after padding
-  mutate(cta + 9, 0x80, Edid::BadExtension); // reserved SVD
+  for (uint8_t reserved : {0, 128, 254, 255}) {
+    auto bytes = good;
+    bytes[cta + 10] = reserved;
+    seal(bytes.data() + cta);
+    CHECK(parseEdid(bytes.data(), bytes.size(), info) == Edid::Ok);
+    CHECK(info.modeCount == 5 && !info.hasVic(reserved) && !info.hasVic(95));
+    CHECK(info.modes[3].vic == 97 && info.modes[4].vic == 16 && info.nativeVic(16));
+  }
   mutate(cta + 12 + 9, 0, Edid::BadTiming);
   mutate(cta + 126, 1, Edid::BadExtension); // nonzero tail within a partial DTD
 
@@ -400,7 +451,7 @@ static void testDisplayId()
     CHECK(info.tile.columns == 49 && info.tile.rows == 3 && info.tile.column == 48 && info.tile.row == 1);
     CHECK(info.tile.width == 1920 && info.tile.height == 2160 && info.tile.singleEnclosure);
     CHECK(info.tile.topologyId[0] == 'T' && info.tile.topologyId[8] == 42);
-    CHECK(!preferredFittingMode(info, link) && !buildDpExternalModes(info, link, DpPixelFormat::Rgb8).count);
+    CHECK(!buildDpExternalModes(info, link, DpPixelFormat::Rgb8).count);
     tile[7] = 21;
     sealDisplayId(tile);
     CHECK(sections(tile) == Edid::BadExtension && !info.tile.columns && !info.modeCount);
@@ -428,13 +479,16 @@ static void testModeBudget()
     const bool fourLanes = pin == 3 || pin == 5;
     CHECK(edidModeFits(k4k60Rb, link) == fourLanes && edidModeFits(k4k60Cta, link) == fourLanes);
     for (const auto &mode : {k1440p60, k4k30, k1080p60}) CHECK(edidModeFits(mode, link));
-    CHECK(preferredFittingMode(info, link) == &info.modes[fourLanes ? 0 : 1]);
+    const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
+    CHECK(modes.count && modes.modes[0].pixelHz == (fourLanes ? 533250000u : 241500000u));
+    CHECK(modes.modes[modes.selected].pixelHz == (fourLanes ? 533250000u : 297000000u));
   }
-  CHECK(preferredFittingMode(info, {kDpRbrKhz, 4}) == &info.modes[2]);
+  const auto rbr = buildDpExternalModes(info, {kDpRbrKhz, 4}, DpPixelFormat::Rgb8);
+  CHECK(rbr.count == 1 && rbr.modes[rbr.selected].pixelHz == 148500000);
   CHECK(edidModeFits(k1080p60, {kDpRbrKhz, 4}) && !edidModeFits(k1080p60, {kDpRbrKhz, 2}));
   CHECK(!edidModeFits(k1440p60, {kDpRbrKhz, 4}) && !edidModeFits(k4k30, {kDpRbrKhz, 4}));
   CHECK(!edidModeFits(k4k60Rb, {kDpHbrKhz, 4}));
-  CHECK(!preferredFittingMode(info, {kDpRbrKhz, 1}));
+  CHECK(!buildDpExternalModes(info, {kDpRbrKhz, 1}, DpPixelFormat::Rgb8).count);
   CHECK(edidModeFits(k1080p60, {kDpHbr3Khz, 4}) && !edidModeFits(k1080p60, {kDpHbr2Khz, 3}));
 
   Block cta{2, 3, 8, 1, 0x43, 97, 95, 16};
@@ -442,10 +496,11 @@ static void testModeBudget()
   const auto ctaOnlyFallback = wireEdid({baseBlock(k4k60Rb, 1), cta});
   CHECK(parseEdid(ctaOnlyFallback.data(), ctaOnlyFallback.size(), info) == Edid::Ok);
   const DpLink link{kDpHbr2Khz, 2};
-  const EdidMode *mode = preferredFittingMode(info, link);
-  CHECK(mode && mode->vic == 95);
+  const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
+  CHECK(modes.count == 2 && modes.modes[modes.selected].pixelHz == 297000000);
+  CHECK(info.modes[2].vic == 95);
   DpMsaTu stream;
-  CHECK(mode && computeDpMsaTu(mode->timing, link, stream) && stream.validSymbols == 53);
+  CHECK(computeDpMsaTu(info.modes[2].timing, link, stream) && stream.validSymbols == 53);
 }
 
 using StatusBytes = std::array<uint8_t, 6>;
@@ -473,6 +528,7 @@ struct Fault {
 struct Sink {
   explicit Sink(std::initializer_list<Script> attempts) : script(attempts) {}
 
+  bool board = false;
   std::vector<Script> script;
   std::array<uint8_t, 16> caps{0x14, 0x14, 0xc4, 0x01, 0, 0, 1};
   std::array<uint8_t, 16> extendedCaps{};
@@ -499,6 +555,7 @@ struct Sink {
 
   Aux auxRead(uint32_t addr, uint8_t *data, size_t size)
   {
+    if (addr == 0x600 && size == 1) { *data = 1; return Aux::Ack; }
     ++reads;
     if (const auto fault = inject(false, addr, size); fault != Aux::Ack) return fault;
     if (addr == 0 && size == caps.size()) {
@@ -535,7 +592,7 @@ struct Sink {
       return Aux::Ack;
     }
     if (addr == 0x107 && size == 2) {
-      CHECK(data[0] == (caps[3] & 1 ? 0x10 : 0) && data[1] == 1);
+      CHECK(data[0] == (!board && (caps[3] & 1) ? 0x10 : 0) && data[1] == 1);
       return Aux::Ack;
     }
     if (addr == 0x102 && size == 1 && data[0] == 0) return Aux::Ack;
@@ -557,7 +614,7 @@ struct Sink {
     return Aux::IoError;
   }
 
-  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre)
+  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre, const DpReceiverCaps &)
   {
     DpQmpPhySettings phy;
     CHECK(validDpLink({rate, lanes}) && lookupDpQmpPhy(rate, {swing, pre}, phy));
@@ -571,11 +628,12 @@ struct Sink {
     return !failPhy;
   }
 
-  void setPattern(Pattern pattern)
+  bool setPattern(Pattern pattern)
   {
     current = pattern;
     patterns.push_back(pattern);
     polls = 0;
+    return true;
   }
 
   void delayUs(unsigned delay) { delays.push_back(delay); }
@@ -897,10 +955,10 @@ static void testBandwidthMatrix()
   edid.modeCount = 2;
   edid.modes[0].timing = k4k60Rb;
   edid.modes[1].timing = k1440p120;
-  CHECK(preferredFittingMode(edid, {kDpHbr3Khz, 2}) == &edid.modes[1]); // raw bandwidth alone ranks 4K first
-  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count == 1); // HBR3 endpoint
+  const auto hbr3 = buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8);
+  CHECK(hbr3.count == 1 && hbr3.modes[hbr3.selected].pixelHz == k1440p120.pixelKhz * 1000);
   edid.modes[1].timing.interlaced = true;
-  CHECK(!preferredFittingMode(edid, {kDpHbr3Khz, 2}));
+  CHECK(!buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count);
 }
 
 static void testExternalModes()
@@ -996,8 +1054,8 @@ static void testExternalModes()
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 }
 
-struct HotplugSink : Sink {
-  using Sink::Sink;
+struct HotplugSink : Sink, sm8750dp::test::PixelBus {
+  explicit HotplugSink(std::initializer_list<Script> attempts) : Sink(attempts) { board = true; }
   std::vector<uint8_t> edid;
   std::vector<Aux> edidReplies;
   size_t nextReply = 0, nextOffset = 0;
@@ -1047,10 +1105,16 @@ struct HotplugSink : Sink {
     return Sink::auxRead(addr, bytes, size);
   }
 
-  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre)
+  bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre, const DpReceiverCaps &caps)
   {
     phyOn = true;
-    return Sink::setPhy(rate, lanes, swing, pre);
+    return Sink::setPhy(rate, lanes, swing, pre, caps);
+  }
+
+  bool startBoardStream(DpLink link, const DpExternalModes &modes, const EdidInfo &)
+  {
+    return prepareSstVideo(*this, link, modes.modes[modes.selected]) &&
+           startStream(link, modes.modes[modes.selected]) && sendSstVideo(*this);
   }
 
   bool startStream(DpLink link, const DpExternalTiming &mode)
@@ -1064,13 +1128,15 @@ struct HotplugSink : Sink {
     return !failStream;
   }
 
-  void teardown()
+  bool teardown()
   {
+    endPixels();
     CHECK(auxOpen && current == Pattern::Disabled);
     ++teardowns;
     streamOn = phyOn = auxOpen = false;
     runningMode = {};
     nextOffset = 0;
+    return true;
   }
 };
 
@@ -1103,7 +1169,8 @@ static void testHotplug()
   CHECK(sink.delays.size() >= 2 && sink.delays[0] == kDpEdidAuxRetryDelayUs && sink.delays[1] == kDpEdidAuxRetryDelayUs);
   CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
   CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 241500000);
-  CHECK(sink.runningMode == port.modes().modes[0]);
+  CHECK(port.modes().selected == 2 && sink.runningMode == port.modes().modes[2]);
+  CHECK(sink.runningMode.horizontal.active == 3840 && sink.runningMode.refresh16_16 == (30u << 16));
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
   CHECK(sink.edidReads == 34 && !sink.irqReads && !sink.teardowns);
   sink.irqStatus = {0x77, 0, 1};  // the other two lanes are inactive after fallback
@@ -1257,6 +1324,12 @@ static void testBranchHotplug()
   checkParked(port, sink);
 }
 
+static void checkEmptyPhy(const DpQmpPhySettings &settings)
+{
+  CHECK(!settings.rate);
+  for (const auto &write : settings.tx) CHECK(!write.offset && !write.value);
+}
+
 static void testQmpTables()
 {
   static_assert(sm8750_dp_qmp_sm8750_max_mbps * 100 == kDpHbr3Khz);
@@ -1281,9 +1354,20 @@ static void testQmpTables()
           CHECK(settings.rate && settings.rate->link_clk_hz == rate.rateKhz * 1000u &&
                 settings.rate->link_mbps == rate.rateKhz / 100 && settings.rate->serdes == rate.overlay &&
                 settings.rate->serdes_count == 9);
-          CHECK(settings.swing == rate.swing[swing][pre] && settings.preemphasis == rate.pre[swing][pre]);
+          // Linux SM8750 offsets_v8 + QSERDES_V8 TX registers, relative to the combo window.
+          const uint8_t level = rate.swing[swing][pre] | 0x20;
+          const uint8_t emphasis = rate.pre[swing][pre] | 0x20;
+          const Sm8750DpQmpWrite expected[] = {
+            {0x3414, 0x27}, {0x3814, 0x27}, {0x340c, 0x20}, {0x380c, 0x20},
+            {0x3414, level}, {0x340c, emphasis}, {0x3814, level}, {0x380c, emphasis},
+          };
+          static_assert(std::size(settings.tx) == std::size(expected));
+          for (size_t i = 0; i < std::size(expected); ++i) {
+            CHECK(settings.tx[i].offset == expected[i].offset);
+            CHECK(settings.tx[i].value == expected[i].value);
+          }
         } else {
-          CHECK(!settings.rate && !settings.swing && !settings.preemphasis);
+          checkEmptyPhy(settings);
         }
         const DpDrive drive = clampDpDrive(swing, pre);
         CHECK(drive.swing == std::min(swing, 3u) && drive.preemphasis == std::min(pre, 3 - drive.swing));
@@ -1294,7 +1378,7 @@ static void testQmpTables()
   for (uint32_t rate : {0u, kDpRbrKhz - 1, kDpHbr2Khz + 1, kDpHbr3Khz + 1, UINT32_MAX}) {
     CHECK(lookupDpQmpPhy(kDpHbr2Khz, {1, 0}, settings));
     CHECK(!lookupDpQmpPhy(rate, {0, 0}, settings));
-    CHECK(!settings.rate && !settings.swing && !settings.preemphasis);
+    checkEmptyPhy(settings);
   }
   CHECK(!lookupDpQmpPhy(kDpHbrKhz, {0, UINT32_MAX}, settings));
   CHECK(!lookupDpQmpPhy(kDpHbrKhz, {UINT32_MAX, 0}, settings));

@@ -94,7 +94,7 @@ struct Peer {
     inputPending[index]=false;reply({packet(Buffers,0,1,5,b)});
   }
   unsigned freeRaw() const {for(unsigned i=0;i<n;++i)if(rawPending[i])return i;return 64;}
-  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64,bool unknown=false) {
+  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64,bool unknown=false,bool corrupt=false) {
     if(index==64)index=freeRaw();
     CHECK(index<raws.size()&&!raws[index].empty());
     if(index>=raws.size()||raws[index].empty())return;
@@ -105,7 +105,15 @@ struct Peer {
     auto *base=arena.data()+b[2]-kArenaBase;
     for(unsigned y=0;y<240;++y)for(unsigned x=0;x<320;++x)base[y*384+x]=uint8_t(token+x+y);
     for(unsigned y=0;y<120;++y)for(unsigned x=0;x<320;++x)base[kUvOffset+y*384+x]=uint8_t((token>>8)+x+y);
-    reply({packet(Buffers,0,2,5,b),packet(0x03000162,0,2,1,{picture})});
+    std::vector<Words> ps={packet(Buffers,0,2,5,b),packet(0x03000162,0,2,1,{picture})};
+    if(corrupt)ps.push_back(packet(0x06000002,2,2,0));
+    reply(ps);
+  }
+  void emptyCorrupt(uint64_t token,uint32_t infoFlags=2,uint32_t infoPort=2) {
+    const unsigned index=freeRaw();CHECK(index<raws.size());if(index>=raws.size())return;
+    auto b=raws[index];rawPending[index]=false;
+    b[7]=0;b[8]=uint32_t(token);b[9]=uint32_t(token>>32);b[10]=0;
+    reply({packet(Buffers,0,2,5,b),packet(0x06000002,infoFlags,infoPort,0)});
   }
   void emptyLast() {
     const unsigned index=freeRaw();CHECK(index<raws.size());if(index>=raws.size())return;
@@ -453,6 +461,100 @@ static void ancillaryPictureTests() {
     f.tx.shutdown();
   }
 }
+static void corruptDataTests() {
+  const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+  // 1. Streaming HFI_INFO_DATA_CORRUPT (0x06000002, kHfiFwInformation, port=2) with full concealed
+  // NV12 FBD delivers the frame, increments r.corrupt, and continues decoding subsequent frames.
+  {
+    Fixture f;f.start(52);
+    f.peer.output(52,0x82,0,64,false,true);
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.r.decoded==1&&f.tx.outputCount==1);
+    SelfTest<Peer>::OutputFrame out;
+    CHECK(f.tx.popOutput(out)&&out.token==52&&out.index<stream::Raws&&out.bytes==kRawBytes);
+    CHECK(f.tx.releaseOutput(out.index,out.token)==0&&f.tx.ledger.pending==0);
+    CHECK(f.tx.streamSubmit(au,sizeof au,53)==0);
+    f.peer.output(53,2);
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.r.decoded==2);
+    f.releaseAll();f.drain();f.close();
+  }
+  // 2. Production VT host mode (initialRawCount=0, caller-owned requeue=false): 6 consecutive
+  // dropped corrupt pictures (> rawQueueCount=4) with live Submitted tokens hand real RAW index/slot
+  // back to the caller as bytes=0 no-output and return RAW slots to free pool without deadlocking.
+  {
+    Fixture f;f.tx.initialRawCount=0;f.start(60);
+    CHECK(f.peer.ftbs==0);
+    for(unsigned i=0;i<6;++i){
+      const uint64_t tok=60+i;
+      if(i>0)CHECK(f.tx.streamSubmit(au,sizeof au,tok)==0);
+      const int rawIdx=f.tx.findFreeRaw();
+      const uint32_t extIova=(i&1)?vsmmu::kZeroCopyBase:0u;
+      const int extSlot=(i&1)?3:-1;
+      CHECK(rawIdx>=0&&f.tx.requeueRaw(unsigned(rawIdx),extIova,extSlot)==0);
+      f.peer.emptyCorrupt(tok);
+      CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.corrupt==i+1&&f.tx.r.decoded==i+1&&f.tx.outputCount==1);
+      SelfTest<Peer>::OutputFrame out;
+      CHECK(f.tx.popOutput(out)&&out.token==tok&&out.index==unsigned(rawIdx)&&out.bytes==0&&out.zeroCopySlot==extSlot);
+      CHECK(f.tx.releaseOutput(out.index,out.token,0,-1,false)==0&&f.tx.ledger.pending==0);
+      const auto *rb=f.layout.find(Raw,out.index);
+      CHECK(!rb->queued&&rb->extIova==0&&rb->extSlot==-1);
+    }
+    // Subsequent normal frame still gets a free RAW and decodes cleanly.
+    CHECK(f.tx.streamSubmit(au,sizeof au,66)==0);
+    const int rawIdx=f.tx.findFreeRaw();
+    CHECK(rawIdx>=0&&f.tx.requeueRaw(unsigned(rawIdx))==0);
+    f.peer.output(66,2);
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.decoded==7);
+    SelfTest<Peer>::OutputFrame out;
+    CHECK(f.tx.popOutput(out)&&out.token==66&&out.index==unsigned(rawIdx)&&out.bytes==kRawBytes);
+    CHECK(f.tx.releaseOutput(out.index,out.token,0,-1,false)==0&&f.tx.ledger.pending==0);
+    CHECK(f.tx.requeueRaw(0)==0);
+    f.drain();f.close();
+  }
+  // 3. Unassociated empty RAW (token=0) with 0x06000002 recycles RAW without retiring live token,
+  // while a bogus non-zero unknown token with 0x06000002 fails closed.
+  {
+    Fixture f;f.start(70);
+    const unsigned ftbsBefore=f.peer.ftbs;
+    f.peer.emptyCorrupt(0);
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.corrupt==1&&f.tx.r.decoded==0&&f.tx.outputCount==0);
+    CHECK(f.peer.ftbs==ftbsBefore+1&&f.tx.ledger.pending==1);
+    f.peer.output(70,2);
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.decoded==1);
+    f.releaseAll();f.drain();f.close();
+  }
+  {
+    Fixture f;f.start(71);
+    f.peer.emptyCorrupt(999);
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi&&f.tx.r.decoded==0);
+    f.tx.shutdown();
+  }
+  {
+    // Duplicate emptyCorrupt for a token already in Phase::Picture must fail closed.
+    Fixture f;f.start(72);
+    f.peer.output(72,2);
+    CHECK(f.tx.pump()==0&&f.tx.r.decoded==1);
+    f.peer.emptyCorrupt(72);
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi);
+    f.tx.shutdown();
+  }
+  // 4. 0x06000002 before rawStarted (Input stage), on port 1, or without kHfiFwInformation,
+  // and 0x06000001 / 0x06000004 all still fail closed.
+  {
+    Fixture f;CHECK(f.tx.prepareInput()==0&&!f.tx.rawStarted);
+    f.peer.reply({Peer::packet(0x06000002u,kHfiFwInformation,2u,0)});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi);
+    f.tx.shutdown();
+  }
+  struct BadInfo { uint32_t type, flags, port; };
+  const BadInfo badInfos[]={{0x06000002u,kHfiFwInformation,1u},{0x06000002u,0u,2u},
+                            {0x06000001u,kHfiFwInformation,2u},{0x06000004u,kHfiFwInformation,2u}};
+  for(const auto &bi:badInfos){
+    Fixture f;f.start(80);
+    f.peer.reply({Peer::packet(bi.type,bi.flags,bi.port,0)});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi&&f.tx.r.decoded==0);
+    f.tx.shutdown();
+  }
+}
 static void finishDispositionTests() {
   using D=stream::FinishDecision;
   // Empty/repeated healthy barriers still run on the worker. An in-flight
@@ -668,6 +770,7 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
   stockReplyWindowTests();
   firstTimeoutObservationTests();passiveHardwareTests();
   ancillaryPictureTests();
+  corruptDataTests();
   finishDispositionTests();
   admissionPublication();
   profileAbiTests();

@@ -10,7 +10,7 @@ inline int64_t divRoundSigned(int64_t num, int64_t den) {
 
 inline AdapterKind classifyAdapter(const PbmState &b, const Sm8750ChargeContract &c,
                                    const ChargeView &view, uint64_t now, bool contractKnown) {
-    if (view.path == PathPump) return AdapterKind::Supervooc;
+    // PathPump also covers identification. Only the attachment evidence below confirms VOOC.
     if (view.path == PathPps) return AdapterKind::UsbPdPps;
     if (view.path == PathFixed9) return AdapterKind::UsbPd;
     if (view.path == PathQc9) return AdapterKind::QuickCharge;

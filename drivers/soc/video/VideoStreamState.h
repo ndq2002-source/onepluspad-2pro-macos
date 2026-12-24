@@ -162,4 +162,98 @@ struct Guest {
   void clear(){request=deadline=0;type=0;replied=false;}
   void cancel(){clear();stopped=true;}
 };
+// Single-record multi-AU host sequencing: keeps 1 dfrm = 1 Ledger Record while
+// maintaining 1-to-1 FIFO RAW preparation and collision-free internal tokens
+// for intermediate reference-only AUs.
+enum class RawAction : uint8_t { None, RequeueArena, RequestDbuf };
+struct RawPick {
+  int index = -1;
+  uint64_t token = 0;
+  RawAction action = RawAction::None;
+};
+struct MultiAu {
+  uint8_t rawPrepared[Credits] = {};
+  uint8_t rawNeeded[Credits] = {};
+  bool dbufUsed[Credits] = {};
+  uint64_t internalTokens[Credits] = {};
+  unsigned internalCount = 0;
+  uint64_t internalSeq = 0;
+
+  void begin(unsigned index, uint8_t aus) {
+    if (index >= Credits) return;
+    rawPrepared[index] = 0;
+    rawNeeded[index] = aus ? aus : 1u;
+    dbufUsed[index] = false;
+  }
+  void clear() {
+    for (unsigned i = 0; i < Credits; ++i) {
+      rawPrepared[i] = 0; rawNeeded[i] = 0; dbufUsed[i] = false; internalTokens[i] = 0;
+    }
+    internalCount = 0;
+  }
+  bool hasInternal(uint64_t tok) const {
+    for (unsigned i = 0; i < internalCount; ++i) if (internalTokens[i] == tok) return true;
+    return false;
+  }
+  bool internalFull() const { return internalCount >= Credits; }
+  bool allocateInternal(const Ledger &l, uint64_t &out) {
+    if (internalCount >= Credits) return false;
+    // Pigeonhole bound: at most Credits guest + (Credits - 1) internal tokens are active.
+    for (unsigned tries = 0; tries < Credits * 2; ++tries) {
+      const uint64_t cand = (1ull << 63) | (++internalSeq);
+      bool used = hasInternal(cand);
+      for (const auto &f : l.frames) if (f.phase != Phase::Free && f.token == cand) { used = true; break; }
+      if (!used) {
+        internalTokens[internalCount++] = cand;
+        out = cand;
+        return true;
+      }
+    }
+    return false;
+  }
+  bool retireInternal(uint64_t tok) {
+    for (unsigned i = 0; i < internalCount; ++i) {
+      if (internalTokens[i] == tok) {
+        internalTokens[i] = internalTokens[--internalCount];
+        internalTokens[internalCount] = 0;
+        return true;
+      }
+    }
+    return false;
+  }
+  bool isDbufUsed(unsigned index) const { return index < Credits && dbufUsed[index]; }
+  void markDbufUsed(unsigned index) { if (index < Credits) dbufUsed[index] = true; }
+  bool readyForSubAu(unsigned index, uint8_t auNext, bool zcReady, uint32_t flags) const {
+    if (index >= Credits) return false;
+    return !zcReady || (flags & kFlagNoShow) || rawPrepared[index] > auNext;
+  }
+  bool readyForFinal(unsigned index, bool zcReady, uint32_t flags) const {
+    if (index >= Credits) return false;
+    return !zcReady || (flags & kFlagNoShow) || rawPrepared[index] >= rawNeeded[index];
+  }
+  void markRawPrepared(unsigned index, bool usedDbuf) {
+    if (index < Credits && rawPrepared[index] < rawNeeded[index]) ++rawPrepared[index];
+    if (index < Credits && usedDbuf) dbufUsed[index] = true;
+  }
+  // Mirror Ledger::nextQueued(): include Phase::Admitting in the serial scan so a later
+  // SyncQueued frame cannot prepare a RAW ahead of a held async admission.
+  RawPick pickRaw(const Ledger &l, bool tiles, const bool dropNoOutput[Credits]) const {
+    int bestIdx = -1;
+    uint64_t bestSerial = UINT64_MAX;
+    for (unsigned i = 0; i < Credits; ++i) {
+      const auto &f = l.frames[i];
+      if ((f.phase == Phase::Admitting || f.phase == Phase::Queued ||
+           f.phase == Phase::SyncQueued || f.phase == Phase::Submitted) &&
+          !dropNoOutput[i] && rawPrepared[i] < rawNeeded[i] && f.serial < bestSerial) {
+        bestSerial = f.serial;
+        bestIdx = int(i);
+      }
+    }
+    if (bestIdx < 0 || l.frames[bestIdx].phase == Phase::Admitting) return RawPick{};
+    const auto &f = l.frames[bestIdx];
+    const bool isFinal = uint32_t(rawPrepared[bestIdx]) + 1u >= uint32_t(rawNeeded[bestIdx]);
+    const bool needArena = !isFinal || (f.flags & kFlagNoShow) || tiles || dbufUsed[bestIdx];
+    return RawPick{bestIdx, f.token, needArena ? RawAction::RequeueArena : RawAction::RequestDbuf};
+  }
+};
 } }

@@ -19,6 +19,24 @@
 namespace sm8750usb {
 
 constexpr const char *kHandoffFunction = "sm8750-usb-handoff";
+// Read-only GCC/TCSR sample at HPD. No QMP access or permission to use it.
+constexpr const char *kPhySampleFunction = "sm8750-usb-phy-sample";
+// Hold combo clocks. USB PM may enable REF after handoff. No ownership of QMP,
+// PIPE, supplies or resets. Keep the service until successful release.
+constexpr const char *kDpResumeFunction = "sm8750-dp-resume";
+constexpr const char *kDpClocksFunction = "sm8750-usb-dp-clocks";
+struct DpClocksRequest {
+  uint32_t size = sizeof(DpClocksRequest);
+  uint32_t version = 1;
+  const void *owner;
+  uint64_t generation;
+  bool acquire;
+};
+
+struct PhySample {
+  uint32_t handoff, gdsc, aux, comAux, pipe, clkref;
+};
+
 enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3 };
 enum HandoffState : uint32_t {
   kHoOff = 0,        // sm8750-usb-handoff=0: never released

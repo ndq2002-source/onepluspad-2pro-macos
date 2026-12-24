@@ -34,6 +34,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     erhaipower::PackCycles packCycles;
     erhaipower::Reserve reserveState;
     erhaipower::ReserveView reported = {true, false, false, 65535};
+    erhaipower::StatusGate statusGate;
     void property(const char *name, OSObject *value) {
         const OSSymbol *key = OSSymbol::withCString(name);
         if (key && value) setPSProperty(key, value);
@@ -141,7 +142,11 @@ public:
         property("PowerTelemetryData", telemetry);
         telemetry->release();
     }
-    bool apply(const PbmState &b, const Sm8750ChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
+    struct ApplyResult {
+        bool newPack = false;
+        bool notify = false;
+    };
+    ApplyResult apply(const PbmState &b, const Sm8750ChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
         bool newPack = false;
         const int32_t *v = b.value;
         auto p = erhaipower::mapPower(b, c, view, now);
@@ -149,21 +154,65 @@ public:
         // Development only (never in the default boot-args): erhai-battery-percent=N reports N % in place of the
         // gauge, to test the low-battery path without draining the pack. Voltage, current and charge stay the gauge's.
         uint32_t testPercent = 0;
-        if (PE_parse_boot_argn("erhai-battery-percent", &testPercent, sizeof(testPercent)) && testPercent <= 100) {
-            p.percent = testPercent;
-            number("TestPercent", testPercent);
-        }
+        const bool hasTestPercent =
+            PE_parse_boot_argn("erhai-battery-percent", &testPercent, sizeof(testPercent)) && testPercent <= 100;
+        if (hasTestPercent) p.percent = testPercent;
         const bool online = p.online;
         const int64_t net = -(int64_t)v[PbmCurrent];
         const bool charging = p.charging;
-        setBatteryInstalled(v[PbmPresent] != 0);
+        const bool installed = v[PbmPresent] != 0;
         const auto r = erhaipower::reserve(reserveState, p, now);
-        setExternalConnected(r.external);
-        setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
+        const bool chargeCapable = online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
-            || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
+            || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink));
+        const uint64_t reason = erhaipower::notChargingReason(p, view);
+        const bool needPack = !pack && packSerial && packCycles.known;
+        erhaipower::StatusSnapshot snap;
+        snap.installed = installed;
+        snap.external = r.external;
+        snap.rawExternal = online;
+        snap.externalChargeCapable = chargeCapable;
+        snap.charging = charging;
+        snap.full = p.full;
+        snap.warn = r.warn;
+        snap.critical = r.critical;
+        snap.contractKnown = p.contractKnown;
+        snap.cycleKnown = packCycles.known;
+        snap.remainingKnown = r.remaining != 65535;
+        snap.pumpDelivering = online && view.pump && view.pumpMv && view.pumpMa;
+        snap.percent = p.percent;
+        snap.notChargingReason = reason;
+        snap.adapterKind = p.adapterKind;
+        snap.hvcCount = p.hvcCount;
+        snap.hvcIndex = p.hvcIndex;
+        snap.cycleCount = packCycles.known ? packCycles.count : 0;
+        // Match PowerSourceMap.h's mutually exclusive adapter-rating branches so live PPS RDO
+        // stepping (c.mv/c.ma) during pump delivery does not bypass StatusGate.
+        if (snap.pumpDelivering) {
+            snap.pumpW = view.pumpW;
+        } else if (online && view.raised) {
+            snap.raised = true;
+            snap.raisedMv = view.mv;
+            snap.raisedMa = view.ma;
+        } else if (online) {
+            if (p.contractKnown) {
+                snap.contractMv = c.mv > 0 ? uint32_t(c.mv) : 0;
+                snap.contractMa = c.ma > 0 ? uint32_t(c.ma) : 0;
+            }
+            if (!(p.contractKnown && c.ma > 0)) snap.usbLimitMa = p.ma;
+        }
+        if (!statusGate.notifyDue(now, snap, needPack)) {
+            // As AppleSmartBattery does on every poll at the critical level: IOPMrootDomain drops the repeats.
+            if (r.critical)
+                if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
+            return {false, false};
+        }
+        if (hasTestPercent) number("TestPercent", testPercent);
+        setBatteryInstalled(installed);
+        setExternalConnected(r.external);
+        setExternalChargeCapable(chargeCapable);
         setIsCharging(charging);
-        chargeReason(erhaipower::notChargingReason(p, view));
+        chargeReason(reason);
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
         OSString *device = OSString::withCString("oplus-battmgr");
@@ -244,9 +293,11 @@ public:
         // As AppleSmartBattery does on every poll at the critical level: IOPMrootDomain drops the repeats.
         if (r.critical)
             if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
-        return newPack;
+        statusGate.recordNotify(now, snap);
+        return {newPack, true};
     }
     void stale() {
+        statusGate.reset();
         property("TelemetryValid", kOSBooleanFalse);
         chargeReason(0);
         adapter({});
@@ -267,18 +318,18 @@ bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c,
     for (int field : fields) if (!pagani_bm_has(&b, field)) return false;
     if (!mapPower(b, c, view, now).valid) return false;
     if (published) {
-        const bool newPack = published->apply(b, c, view, now);
-        if (newPack) published->registerPack();
-        published->updateStatus();
+        const auto res = published->apply(b, c, view, now);
+        if (res.newPack) published->registerPack();
+        if (res.notify) published->updateStatus();
         return true;
     }
     AppleSmartBattery *battery = OSTypeAlloc(AppleSmartBattery);
     if (!battery || !battery->init()) { OSSafeReleaseNULL(battery); return false; }
     battery->initPackSerial();
     if (!battery->attach(owner)) { battery->release(); return false; }
-    const bool newPack = battery->apply(b, c, view, now);
-    if (newPack) battery->registerPack();
-    battery->updateStatus();
+    const auto res = battery->apply(b, c, view, now);
+    if (res.newPack) battery->registerPack();
+    if (res.notify) battery->updateStatus();
     published = battery;
     battery->registerService();
     return true;

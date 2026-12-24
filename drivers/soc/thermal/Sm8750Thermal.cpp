@@ -30,6 +30,7 @@ using namespace sm8750thermal;
 
 extern "C" {
 void adreno830_dcvs_park(void);
+void adreno830_dcvs_input_pressure(bool warm);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
 // The fused bin's GPU levels in kHz, lowest first, up to the effective top; returns how many.
 uint32_t erhai_gpu_levels_khz(uint32_t *khz, uint32_t capacity);
@@ -544,10 +545,12 @@ void Sm8750Thermal::poll() {
     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
     bool critical = false;
+    int freshPeak = -2049;
+    unsigned freshZones = 0;
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].base) continue;
         int peak = -2049, passivePeak = -2049;
-        unsigned hottest = 0, valid = 0;
+        unsigned hottest = 0, valid = 0, passiveCount = 0;
         for (unsigned s = 0; s < erhai::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
             // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
             // VALID bit; without one, the second read when it equals the first, else the third when it equals the second.
@@ -568,9 +571,16 @@ void Sm8750Thermal::poll() {
             ++valid;
             if (temp * 100 >= erhai::criticalMilliC) critical = true;
             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
-            if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
+            if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast) {
+                ++passiveCount;
+                if (temp > passivePeak) passivePeak = temp;
+            }
         }
-        if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
+        if (c < 3 && passivePeak > -2049) {
+            hottestDeciC[c] = passivePeak;
+            if (passivePeak > freshPeak) freshPeak = passivePeak;
+            if (passiveCount == erhai::tsens[c].passiveLast) ++freshZones;
+        }
         if (doLog || critical) {
             if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
             else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
@@ -620,6 +630,9 @@ void Sm8750Thermal::poll() {
         readConnectors();
     }
     const uint64_t now = mach_absolute_time();
+    const bool warm = tracker.updateHeat(freshPeak, freshZones == 3);
+    adreno830_dcvs_input_pressure(warm);
+    setProperty("input-thermal-pressure", warm);
     uint32_t speedPct = 100u;
     for (unsigned d = 0; d < 2; ++d) {
         if (!domains[d].count) continue;
@@ -769,6 +782,7 @@ void Sm8750Thermal::stop(IOService *provider) {
         timer->cancelTimeout();
         loop->removeEventSource(timer);
     }
+    adreno830_dcvs_input_pressure(false);
     taskDemand = false;
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {

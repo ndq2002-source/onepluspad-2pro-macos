@@ -63,7 +63,7 @@ constexpr uint32_t kTelemetryMs = 1000;
 // Bounded idle wait when no pump or telemetry deadline is active (Sm8750Irq.h wakeLogMs 60 s window).
 constexpr uint32_t kIdleWaitMs = 60000;
 // Bounded wait for wcd939x_usbss_switch_update over 100 kHz I2C (~15 transfers + 50 us settling).
-constexpr uint64_t kDpReqTimeoutMs = 500;
+
 // The highest fixed priority a kernel thread gets: the kernel task's base (BASEPRI_KERNEL 81) plus this importance
 // reaches its maximum, MAXPRI_KERNEL 95 (thread_policy.c thread_recompute_priority clamps there).
 constexpr integer_t kImportance = 95 - 81;
@@ -141,8 +141,12 @@ struct Telemetry {
     uint8_t end;
     bool responded, delivering, needsBuckOff, buckReady, blocked, faulted;
     const char *lastExit, *lastRetry;
+    unsigned voocArms, voocIrqs, hintRetries, voocReadErrors;
+    uint8_t voocFirstFlags, voocLastFlags;
+    int routeResult;
     int rearmDiffMv, rearmIbusMa;
-    unsigned rearmSetMv;
+    unsigned rearmSetMv, adcRestores;
+    int rearmGaugeMv, rearmPumpMv;
     uint32_t exits, code, rehandshakes, rxErrors, txErrors, missedAsks, attachment;
     int32_t model, ibus[2], vbusMv, vbatMv, connectorMc[2], connectorResult[2];
     uint64_t frames, framesOver1Ms;
@@ -181,10 +185,10 @@ class ErhaiPump : public IOService {
     IOLock *lock = nullptr;
     bool quit = false, finished = false, threadStarted = false;
     bool modelWoke = false;        // ErhaiPower changed its want
-    bool dpReqBusy = false, dpReqPending = false, dpReqDone = false;
-    bool dpReqDp = false, dpReqUsb = false;
-    uint8_t dpReqOrientation = 0;
-    int dpReqResult = 0;
+    usbss::SbuOwner sbuOwner{};
+    ErhaiSbuRequest sbu{};
+    bool sbuPending = false;
+    bool hostWoke = false; // USB resumed while the switch worker is still held
     bool powerJoined = false;
     bool powerSeenOn = false;      // first setPowerState(kOn) arrived (pre-kOn kOff is not a sleep)
     bool sleepPending = false;     // setPowerState(kOff) waiting for acknowledgeSetPowerState()
@@ -212,10 +216,14 @@ class ErhaiPump : public IOService {
     usbss::UsbssIo usbssIo();
     int routeDpdm(bool pump);
     void handleDpRequest();
-    void failPendingDp(int err, bool enterHold = false);
+    int queueDpLocked(const ErhaiSbuRequest &request);
+    void publishSwitch();
+    void parkDp(int err);
+    int restoreDp();
     int connectorTemp(unsigned which, int *mc);
 public:
-    int setDpMode(bool dp, bool usb, uint8_t orientation);
+    void hostWake();
+    int requestDp(const ErhaiSbuRequest &request);
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
@@ -284,92 +292,138 @@ int ErhaiPump::routeDpdm(bool pump)
     return usbss::routeDpdm(usbssIo(), pump);
 }
 
-void ErhaiPump::failPendingDp(int err, bool enterHold)
+// Only the owner thread may park the switch. No I2C operation can still be
+// running on that thread, and the lock excludes a late submission.
+void ErhaiPump::parkDp(int err)
 {
     IOLockLock(lock);
-    if (enterHold) held = true;
-    if (dpReqPending) {
-        dpReqPending = false;
-        dpReqBusy = false;
-        dpReqResult = err;
-        dpReqDone = true;
-        IOLockWakeup(lock, &dpReqDone, false);
-    }
+    held = true;
+    hostWoke = false;
+    const auto last = sbu;
+    sbu = {};
+    sbuPending = false;
     IOLockUnlock(lock);
+    const int restore = restoreDp();
+    if (last.complete) last.complete(last.owner, last.generation, restore ? restore : err, sbuOwner.restoreNeeded);
+}
+
+int ErhaiPump::restoreDp()
+{
+    if (!sbuOwner.restoreNeeded) return 0;
+    const bool charging = status.end == PumpStatus::Running && activeKind == PumpWant::Svooc;
+    const int ret = sbuOwner.apply(usbssIo(), false, 0, charging);
+    setProperty("SBURestoreErrno", uint32_t(-ret), 32);
+    return ret;
 }
 
 void ErhaiPump::handleDpRequest()
 {
     IOLockLock(lock);
-    if (!dpReqPending) {
+    if (!sbuPending || held || sleepPending || quit) {
         IOLockUnlock(lock);
         return;
     }
-    const bool dp = dpReqDp, usb = dpReqUsb;
-    const uint8_t orientation = dpReqOrientation;
-    dpReqPending = false;
+    const auto work = sbu;
+    sbuPending = false;
     IOLockUnlock(lock);
 
-    const bool supervoocActive = status.end == PumpStatus::Running && activeKind == PumpWant::Svooc;
-    const int ret = !switchPresent ? usbss::kErrNoDev
-                    : held         ? usbss::kErrBusy
-                                   : usbss::applyDpMode(usbssIo(), dp, usb, orientation, supervoocActive);
-
+    const bool charging = status.end == PumpStatus::Running && activeKind == PumpWant::Svooc;
+    const int ret = work.dp ? sbuOwner.apply(usbssIo(), true, work.orientation, charging) : restoreDp();
     IOLockLock(lock);
-    dpReqResult = ret;
-    dpReqDone = true;
-    dpReqBusy = false;
-    IOLockWakeup(lock, &dpReqDone, false);
+    // If a new target arrived during I2C, its kick advances the worker's
+    // generation. The next iteration reconciles even a completed stale write.
+    const bool current = !sbuPending && !sleepPending && !quit;
+    if (current && !work.dp && !ret) sbu = {};
+    IOLockUnlock(lock);
+    if (current) work.complete(work.owner, work.generation, ret, sbuOwner.restoreNeeded);
+}
+
+void ErhaiPump::hostWake()
+{
+    IOLockLock(lock);
+    if (held && !sleepPending && !quit && !finished) hostWoke = true;
     IOLockUnlock(lock);
 }
 
-int ErhaiPump::setDpMode(bool dp, bool usb, uint8_t orientation)
+int ErhaiPump::queueDpLocked(const ErhaiSbuRequest &request)
 {
-    if (orientation > 1) return usbss::kErrInval;
-    IOLockLock(lock);
-    if (quit || finished || !switchPresent) {
-        IOLockUnlock(lock);
-        return usbss::kErrNoDev;
+    // A new PAN after either wake can beat the worker clearing held. Queue only
+    // the new target. handleDpRequest waits for the wake restore.
+    const int ret = quit || finished || !switchPresent ? usbss::kErrNoDev :
+                    (held && !resumed && !hostWoke) || sleepPending ? usbss::kErrBusy : 0;
+    if (!ret) {
+        sbu = request;
+        sbuPending = true;
     }
-    if (held || dpReqBusy) {
-        IOLockUnlock(lock);
-        return usbss::kErrBusy;
-    }
-    dpReqDp = dp;
-    dpReqUsb = usb;
-    dpReqOrientation = orientation;
-    dpReqDone = false;
-    dpReqBusy = true;
-    dpReqPending = true;
-    IOLockUnlock(lock);
-    kick();
-
-    const uint64_t deadline = mach_absolute_time() + ticks(kDpReqTimeoutMs * 1000000ULL);
-    IOLockLock(lock);
-    while (!dpReqDone) {
-        const int wait = IOLockSleepDeadline(lock, &dpReqDone, deadline, THREAD_UNINT);
-        if (wait == THREAD_TIMED_OUT && !dpReqDone) {
-            if (dpReqPending) {
-                dpReqPending = false;
-                dpReqBusy = false;
-                dpReqDone = true;
-            }
-            IOLockUnlock(lock);
-            return usbss::kErrTimedOut;
-        }
-    }
-    const int ret = dpReqResult;
-    IOLockUnlock(lock);
     return ret;
 }
 
-extern "C" int erhai_usbss_set_dp_mode(bool dp, bool usb, uint8_t orientation)
+int ErhaiPump::requestDp(const ErhaiSbuRequest &request)
 {
-    __atomic_add_fetch(&gUsbssCalls, 1, __ATOMIC_ACQ_REL);
-    ErhaiPump *owner = __atomic_load_n(&gUsbssOwner, __ATOMIC_ACQUIRE);
-    const int ret = owner ? owner->setDpMode(dp, usb, orientation) : usbss::kErrNoDev;
-    __atomic_sub_fetch(&gUsbssCalls, 1, __ATOMIC_RELEASE);
+    IOLockLock(lock);
+    const int ret = queueDpLocked(request);
+    IOLockUnlock(lock);
+    if (!ret) kick();
     return ret;
+}
+
+// ErhaiPower.cpp:430 serializes PANs. The sole producer writes only the
+// inactive slot. The pump takes the latest target once, after bus probe.
+// A producer losing the exchange must submit through the published owner.
+struct BootSbu {
+    ErhaiSbuRequest slots[2]{};
+    ErhaiSbuRequest *latest = nullptr;
+
+    bool offer(const ErhaiSbuRequest &request) {
+        auto *old = __atomic_load_n(&latest, __ATOMIC_ACQUIRE);
+        if (old == slots + 2) return false;
+        auto *next = old == slots ? slots + 1 : slots;
+        *next = request;
+        return __atomic_compare_exchange_n(&latest, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    ErhaiSbuRequest take() {
+        auto *last = __atomic_exchange_n(&latest, slots + 2, __ATOMIC_ACQ_REL);
+        return last && last != slots + 2 ? *last : ErhaiSbuRequest{};
+    }
+};
+static BootSbu gBootSbu;
+
+static bool failSwitchStart()
+{
+    const auto last = gBootSbu.take();
+    if (last.complete) last.complete(last.owner, last.generation, usbss::kErrNoDev, false);
+    return false;
+}
+
+void ErhaiPump::publishSwitch()
+{
+    // Serialize the first target with any newer request arriving at handoff.
+    IOLockLock(lock);
+    if (switchPresent) __atomic_store_n(&gUsbssOwner, this, __ATOMIC_RELEASE);
+    const auto last = gBootSbu.take();
+    const int err = last.complete ? queueDpLocked(last) : 0;
+    IOLockUnlock(lock);
+    if (err) last.complete(last.owner, last.generation, err, false);
+}
+
+extern "C" int erhai_usbss_request(const ErhaiSbuRequest *request)
+{
+    if (!request || !request->complete || request->orientation > 1) return usbss::kErrInval;
+    if (gBootSbu.offer(*request)) return 0;
+    __atomic_add_fetch(&gUsbssCalls, 1, __ATOMIC_SEQ_CST);
+    ErhaiPump *owner = __atomic_load_n(&gUsbssOwner, __ATOMIC_SEQ_CST);
+    const int ret = owner ? owner->requestDp(*request) : usbss::kErrNoDev;
+    __atomic_sub_fetch(&gUsbssCalls, 1, __ATOMIC_SEQ_CST);
+    return ret;
+}
+
+extern "C" void erhai_usbss_host_wake()
+{
+    __atomic_add_fetch(&gUsbssCalls, 1, __ATOMIC_SEQ_CST);
+    ErhaiPump *owner = __atomic_load_n(&gUsbssOwner, __ATOMIC_SEQ_CST);
+    if (owner) owner->hostWake();
+    __atomic_sub_fetch(&gUsbssCalls, 1, __ATOMIC_SEQ_CST);
 }
 
 int ErhaiPump::connectorTemp(unsigned which, int *mc)
@@ -567,14 +621,18 @@ void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed)
         const PumpPower none = {0, 0, 0};
         erhai_power_pump_power(&none);
     }
-    failPendingDp(usbss::kErrBusy, true);
+    parkDp(usbss::kErrBusy);
     cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
     IOLockLock(lock);
     const bool ack = sleepPending;
     sleepPending = false;
+    // kOn may already be included in run()'s wake generation while
+    // suspend was retrying. Ensure the parked worker takes another pass.
+    const bool wake = resumed;
     IOLockUnlock(lock);
     if (ack) acknowledgeSetPowerState();
+    if (wake) kick();
 }
 
 IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
@@ -593,6 +651,7 @@ IOReturn ErhaiPump::setPowerState(unsigned long state, IOService *)
         IOLockUnlock(lock);
         return sm8750power::kAckNow;
     }
+    resumed = hostWoke = false;
     sleepPending = true;
     IOLockUnlock(lock);
     kick();
@@ -651,6 +710,18 @@ void ErhaiPump::publishTelemetry(const Telemetry &t)
     p.num("RearmDiffMV", uint64_t(int64_t(t.rearmDiffMv)), 64);
     p.num("RearmIbusMA", uint64_t(int64_t(t.rearmIbusMa)), 64);
     p.num("RearmSetMV", t.rearmSetMv);
+    p.num("RearmGaugeMV", t.rearmGaugeMv);
+    p.num("RearmPumpMV", t.rearmPumpMv);
+    p.num("PPSAdcRestores", t.adcRestores);
+    p.num("VoocArms", t.voocArms);
+    p.num("VoocIrqs", t.voocIrqs);
+    p.num("VoocReadErrors", t.voocReadErrors);
+    if (t.voocIrqs != t.voocReadErrors) {
+        p.num("VoocFirstFlags", t.voocFirstFlags);
+        p.num("VoocLastFlags", t.voocLastFlags);
+    }
+    p.num("VoocHintRetries", t.hintRetries);
+    p.num("VoocRouteErrno", uint32_t(-t.routeResult));
     p.num("Exits", t.exits);
     p.num("RequestCode", t.code);
     if (t.model >= 0) p.num("AdapterModel", uint32_t(t.model));
@@ -696,10 +767,20 @@ void ErhaiPump::telemetry(uint64_t now)
     t.faulted = status.faulted;
     if (session) {
         t.lastExit = session->lastExit;
+        t.voocArms = session->voocArms;
+        t.voocIrqs = session->voocIrqs;
+        t.voocReadErrors = session->voocReadErrors;
+        t.voocFirstFlags = session->voocFirstFlags;
+        t.voocLastFlags = session->voocLastFlags;
+        t.hintRetries = session->hintRetries;
+        t.routeResult = session->routeResult;
         t.lastRetry = session->lastRetry;
         t.rearmDiffMv = session->rearmDiffMv;
         t.rearmIbusMa = session->rearmIbusMa;
         t.rearmSetMv = session->rearmSetMv;
+        t.rearmGaugeMv = session->rearmGaugeMv;
+        t.rearmPumpMv = session->rearmPumpMv;
+        t.adcRestores = session->adcRestores;
         t.exits = session->exits;
         t.code = session->requestCode();
         t.rehandshakes = session->rehandshakes;
@@ -709,7 +790,7 @@ void ErhaiPump::telemetry(uint64_t now)
         t.model = session->model();
     }
     t.ibus[0] = ibus[0];
-    t.ibus[1] = ibus[1];
+    t.ibus[1] = session ? session->secondaryMa(ibus[1]) : 0;
     t.vbusMv = vbusMv;
     t.vbatMv = vbatMv;
     for (unsigned i = 0; i < 2; ++i) {
@@ -733,7 +814,7 @@ void ErhaiPump::telemetry(uint64_t now)
     // The adapter details while the pump holds the input: the rating of a SUPERVOOC model or of the PPS source
     // (its APDO's highest voltage times the source limit); unknown, the adapter power is VBUS x IBUS.
     const PumpPower power = {status.delivering && vbusMv > 0 ? uint32_t(vbusMv) : 0,
-                             status.delivering && ibus[0] + ibus[1] > 0 ? uint32_t(ibus[0] + ibus[1]) : 0,
+                             status.delivering && t.ibus[0] + t.ibus[1] > 0 ? uint32_t(t.ibus[0] + t.ibus[1]) : 0,
                              status.delivering && session ? session->adapterWatts() : 0};
     erhai_power_pump_power(&power);
 }
@@ -741,7 +822,7 @@ void ErhaiPump::telemetry(uint64_t now)
 void ErhaiPump::run()
 {
     setUp();
-    if (switchPresent) __atomic_store_n(&gUsbssOwner, this, __ATOMIC_RELEASE);
+    publishSwitch();
     erhai_power_pump_attach(wakeEntry, this);
     PumpFeed feed = {};
     bool stepDue = true;
@@ -751,14 +832,17 @@ void ErhaiPump::run()
         const uint32_t seen = sm8750irq::generation(word);
         const uint64_t wokeAt = mach_absolute_time();
         IOLockLock(lock);
-        const bool leaving = quit, resume = resumed && held;
-        resumed = false;
-        if (resume) held = false;
+        const bool leaving = quit, resume = resumed && held && !sleepPending;
+        if (!sleepPending) resumed = false;
+        if (resume) held = hostWoke = false;
         if (modelWoke) stepDue = true;
         modelWoke = false;
         IOLockUnlock(lock);
         if (leaving) break;
         if (resume) {
+            // A sleep-time bus fault may have left AUX connected. Reconcile
+            // before allowing the charge session to use the switch again.
+            restoreDp();
             if (ready) irqPin.arm();
             stepDue = true;
         }
@@ -779,6 +863,7 @@ void ErhaiPump::run()
             cpuHold.sync(cpuPort, CpuLatencyHold::shouldHold(usable, held, status, session->kind(), openingSvooc));
             Input in;
             in.want = feed.want;
+            in.voocHintAt = feed.voocHintAt;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
             in.irqPendingSinceMs = irqPin.latched() ? uptimeMs() : 0;
             read_random(&random, sizeof random);
@@ -807,10 +892,10 @@ void ErhaiPump::run()
         if (sleepRetryAt) sooner(sleepRetryAt);
         sleepUntil(seen, deadline);
     }
-    __atomic_store_n(&gUsbssOwner, nullptr, __ATOMIC_RELEASE);
-    failPendingDp(usbss::kErrNoDev);
-    // Drain any in-flight erhai_usbss_set_dp_mode caller before tearDown() releases the I2C bus and lock.
-    while (__atomic_load_n(&gUsbssCalls, __ATOMIC_ACQUIRE) != 0) IOSleep(1);
+    __atomic_store_n(&gUsbssOwner, nullptr, __ATOMIC_SEQ_CST);
+    parkDp(usbss::kErrNoDev);
+    // Drain in-flight switch requests and host wake callbacks before tearDown() releases the I2C bus and lock.
+    while (__atomic_load_n(&gUsbssCalls, __ATOMIC_SEQ_CST) != 0) IOSleep(1);
     tearDown();
     IOLockLock(lock);
     finished = true;
@@ -850,12 +935,12 @@ void ErhaiPump::tearDown()
 
 bool ErhaiPump::start(IOService *provider)
 {
-    if (!IOService::start(provider)) return false;
+    if (!IOService::start(provider)) return failSwitchStart();
     lock = IOLockAlloc();
-    if (!lock) return false;
+    if (!lock) return failSwitchStart();
     word = &own.gen;
     thread_t thread = nullptr;
-    if (kernel_thread_start(entry, this, &thread) != KERN_SUCCESS) return false;
+    if (kernel_thread_start(entry, this, &thread) != KERN_SUCCESS) return failSwitchStart();
     threadStarted = true;
     // Fixed priority (no timeshare decay), then the highest a kernel thread gets.
     thread_extended_policy_data_t fixed = {FALSE};

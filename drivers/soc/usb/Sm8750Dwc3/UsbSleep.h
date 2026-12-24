@@ -15,6 +15,7 @@
 #pragma once
 #include <stdint.h>
 #include "Sm8750UsbHw.h"
+#include "UsbHandoff.h"
 
 namespace sm8750usb {
 
@@ -177,17 +178,63 @@ template <class H> void rollbackBranches(H &h, uint32_t gatedMask)
   }
 }
 
+// sm8750.dtsi:3216-3235 and phy-qcom-qmp-combo.c:qmp_combo_com_init.
+// The PM lock covers admission, release and the off transition. PIPE is
+// shared, but a USB2 dock need not have an active SuperSpeed clock.
+class DpClockHold {
+ public:
+  bool held() const { return owner != nullptr; }
+
+  template <class H>
+  bool update(const DpClocksRequest &r, H &hw, bool awake, uint32_t role, uint32_t ask)
+  {
+    using namespace sm8750hw;
+    if (r.size != sizeof(r) || r.version != 1 || !r.owner || !r.generation) return false;
+    if (!r.acquire) {
+      if (owner != r.owner || generation != r.generation) return false;
+      owner = nullptr;
+      return true;
+    }
+    if (held() || !awake || ask != kAskState || (role != kHoDevice && role != kHoReleased)) return false;
+    const auto running = [](uint32_t v) { return (v & (kCbcrClkEnable | kCbcrClkOff)) == kCbcrClkEnable; };
+    const auto ref = hw.tcsrUsb3();
+    const auto cfg = hw.gcc(kGccUsb3PhyGdsc + kGdscCfgOff);
+    const auto gdsc = hw.gcc(kGccUsb3PhyGdsc);
+    if (ref == UINT32_MAX || cfg == UINT32_MAX || !(cfg & kGdscPowerUpComplete) ||
+        (gdsc & (kGdscPwrOn | kGdscSwCollapse)) != kGdscPwrOn || !running(hw.gcc(kGccUsb3PhyAux)) ||
+        !running(hw.gcc(kGccUsb3PhyComAux))) return false;
+    if (!(ref & 1u)) {
+      if (role != kHoReleased) return false;
+      // TCSR_USB3_CLKREF_EN is shared with USB. As on wake, only USB
+      // power-down may gate it once the controller has halted.
+      hw.tcsrUsb3Write(ref | 1u);
+      hw.udelay(10); // Linux clk-branch.c, BRANCH_HALT_DELAY
+      const auto enabled = hw.tcsrUsb3();
+      if (enabled == UINT32_MAX || !(enabled & 1u)) return false;
+    }
+    owner = r.owner;
+    generation = r.generation;
+    return true;
+  }
+
+ private:
+  const void *owner = nullptr;
+  uint64_t generation = 0;
+};
+
 // Gate the 8 USB30/PHY GCC clocks (including aggre_usb3_prim_axi on aggre1_noc -> SN2 -> SN0),
 // preserve RETAIN_FF_ENABLE without SW_COLLAPSE on both PWRSTS_RET_ON GDSCs per Linux
 // drivers/clk/qcom/gcc-sm8750.c (gcc_usb30_prim_gdsc, gcc_usb3_phy_gdsc) and gdsc.c (gdsc_disable),
 // and clear TCSR USB2/USB3 clkref enables after DWC3 halt.
-template <class H> SleepPowerResult sleepPowerDown(H &h)
+template <class H> SleepPowerResult sleepPowerDown(H &h, bool keepCombo = false)
 {
   using namespace sm8750hw;
   SleepPowerResult res;
   uint32_t gatedMask = 0;
   for (unsigned i = 0; i < kSleepBranchCount; ++i) {
     const SleepBranch &b = kSleepBranches[i];
+    if (keepCombo && (b.offset == kGccUsb3PhyPipe || b.offset == kGccUsb3PhyAux || b.offset == kGccUsb3PhyComAux))
+      continue;
     const uint32_t v = h.gcc(b.offset);
     if (v & kCbcrClkEnable) { h.gccWrite(b.offset, v & ~kCbcrClkEnable); gatedMask |= 1u << i; ++res.branchesGated; }
     if (b.halt == HaltCheck::kHalt) {
@@ -204,7 +251,9 @@ template <class H> SleepPowerResult sleepPowerDown(H &h)
   }
   res.gdscCollapsed = true;
   if (const uint32_t u2 = h.tcsrUsb2(); u2 & 1u) h.tcsrUsb2Write(u2 & ~1u);
-  if (const uint32_t u3 = h.tcsrUsb3(); u3 & 1u) h.tcsrUsb3Write(u3 & ~1u);
+  if (!keepCombo) {
+    if (const uint32_t u3 = h.tcsrUsb3(); u3 & 1u) h.tcsrUsb3Write(u3 & ~1u);
+  }
   return res;
 }
 

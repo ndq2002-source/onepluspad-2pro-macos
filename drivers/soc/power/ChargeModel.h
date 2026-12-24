@@ -52,6 +52,7 @@ struct ChargeModel {
     // online: until then (3 s at most) a closed gate is no reason for 9 V.
     uint32_t gateSeq = 0;             // PumpWant::sequence when online rose or the attachment changed
     uint64_t gateAt = 0;
+    uint64_t lastDetachAt = 0;       // PD indication can precede the first online sample
     bool pumpFirst = false;           // this decision keeps 5 V for the pump
     PumpWant pumpWant;                // for the pump session, after each decision
     Write last;                       // the last finished write
@@ -79,6 +80,13 @@ struct ChargeModel {
     static constexpr unsigned kLimitMin = 55, kLimitMax = 100, kLimitDelta = 5;
     static bool validLimit(unsigned n) { return n == 0 || (n >= kLimitMin && n <= kLimitMax); }
     bool full() const { return online && cell.charged(sample.soc); }
+    // Confirm the stop independently of the charge request. This does not
+    // claim battery isolation: the gauge may still show a net discharge.
+    bool fullStopConfirmed(const Facts &f) const {
+        return full() && f.usb.known && f.usb.online && !supply.suspended && !supply.pump.open &&
+            !supply.pump.closing && !levers.inFlight && levers.same(ChgEn, 0) &&
+            f.battery.known && f.battery.enableKnown && !f.battery.enable;
+    }
     bool raised(const Facts &f) const { return online && supply.raisedPath() && supply.risen(f); }
     // The input is changing: a 9 V request taken while VBUS is not there
     // yet, a pump session open or closing, a retry waiting for 5 V, a PPS
@@ -144,6 +152,9 @@ struct ChargeModel {
         } else {
             levers.applied[w.lever] = {};
             levers.retryAt[w.lever] = now + Levers::retryMs;
+            // A lost reply may still have changed VBUS. Undo before restoring the saved input limit.
+            if (supply.path == Supply::Fixed9 && w.lever == Pdo && w.value == fixedMv)
+                supply.fail(now, Supply::WriteFailed, result);
         }
         // Detection is asked once per 30 s, answered or not.
         if (w.lever == QcDetect) { supply.qcProbed = true; supply.qcProbedAt = now; }
@@ -180,6 +191,7 @@ struct ChargeModel {
             else if (!holdSince) detaching = false;    // back, with its tail
         }
         ppsCaps(f, s);
+        if (hold || !f.usb.known) supply.pump.pps.fixedSince = 0;
         if (hold) { publish(now); return {}; }
         if (f.battery.known)
             held = validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
@@ -225,7 +237,7 @@ struct ChargeModel {
             if (buckOff) supply.suspended = true;
             supply.plan(f, s, fixedMv, p, buckOff, pumpSourceUA);
             p.qcDetect = qcDetect(f, s, allowed, now);
-            pumpReason(f, s);
+            pumpReason(f, s, now);
             ppsReason(f, s);
             if (online && supply.reason != Supply::InUse && supply.reason != Supply::Offline)
                 charging.reason = supply.reason;
@@ -331,7 +343,8 @@ private:
         if (mw > charging.peakMw) charging.peakMw = mw;
     }
     // The model ends an attachment for the pump session: it detaches.
-    void nextAttachment(uint64_t now) {
+    void nextAttachment(uint64_t now, uint64_t sleptMs) {
+        lastDetachAt = now + sleptMs;
         pumpWant.attachment++;
         pumpWant.sequence++;
         // A new attachment starts the connector gate again.
@@ -364,9 +377,9 @@ private:
             // Idle on an open session: it is not running and never said why.
             // A failure that the source's own reset caused is no failure of
             // the pump path; one the session had before is kept through it.
-            // PPS has no backoff: the fixed contract takes over.
+            // Once PPS has failed, prefer the fixed contract between retry slots.
             if (st.end == PumpStatus::Tail) startTail(f, now);
-            else if (!svooc) r.pps.fellBack = true;
+            else if (!svooc) r.pps.fellBackAt = now;
             else if (!st.sourceLost) r.fail(now);
             // The far end of the cable can move to another port within the hold: one that stays silent is not the brick.
             if (svooc && st.end == PumpStatus::Declined && !st.responded) r.evidence = false;
@@ -379,7 +392,7 @@ private:
                 pumpOpenTimeouts++;
                 r.resulted = true;
                 if (svooc) r.fail(now);
-                else r.pps.fellBack = true;
+                else r.pps.fellBackAt = now;
                 r.open = false;
                 closed();
             }
@@ -444,7 +457,7 @@ private:
         r.evidence = old.evidence && voocKeepActive(f, now);
         // ... and its retry, also from 9 V where only a reason brings the pump back.
         r.once = old.backoff;
-        nextAttachment(now);
+        nextAttachment(now, f.usb.sleptMs);
         attachmentEnded = holdSince != 0;
         detaching = false;
     }
@@ -501,7 +514,8 @@ private:
         // Once APSD names BrickID, try immediately. Keep the open probe
         // eligible until it reports its result, even though it used its try.
         const bool canClaimDpdm = !r.brickIdTried || (r.open && svooc);
-        const bool dedicated = r.evidence || s.dedicated || (canClaimDpdm && s.brickId) || guess;
+        const bool dedicated = r.evidence || (voocCandidate(f, now) &&
+            (s.dedicated || (canClaimDpdm && s.brickId) || guess));
         // Not measured is not hot: until a report saw the source online (3 s
         // at most) the connector gate says nothing.
         const bool reported = pumpWant.online && int32_t(st.seen - gateSeq) >= 0;
@@ -520,18 +534,36 @@ private:
         // contract, where a live APDO is the reason.
         const bool stable = (supply.raisedPath() && supply.risen(f)) || (fresh && st.delivering);
         if (stable && !r.stableSeen) { r.stableSeen = true; r.stableSince = now; }
-        const bool ppsOk = ppsApdo && st.ppsReady && !st.blocked && !r.blocked && !st.exhausted && !r.tail &&
+        const bool ppsOk = ppsApdo && st.ppsReady && !st.blocked && !r.blocked && !r.tail &&
             pumpCellOk(f) && raiseAllowed(f) && ppsCellOk(f);
+        // A failed walk can outlive a transient input drop. Only borrow the
+        // second retry slot after sustained fixed power. A previous delivery
+        // removes the normal slot quota, so charge this reservation separately.
+        if (!st.exhausted || !ppsOk || !fresh || !s.fixedUA || supply.path != Supply::Fixed9 ||
+            !supply.risen(f) || supply.suspended || r.pps.exhaustionRetried)
+            r.pps.fixedSince = 0;
+        else if (!r.pps.fixedSince) r.pps.fixedSince = now;
+        const bool retryExhausted = r.pps.fixedSince && now >= r.pps.fixedSince + RetrySlots::secondMs;
+        const uint64_t hintAt = f.usb.voocHintAt;
+        const bool freshHint = validVoocHint(f, now) && hintAt != r.voocHintUsedAt;
+        const bool firstHint = freshHint && !r.evidence && !r.svooc.delivered && !r.backoff &&
+            !r.voocHintUsedAt && !r.svooc.attempts;
+        const bool hintRetry = freshHint && !r.evidence && !r.svooc.delivered && (!r.backoff || now >= r.retryAt);
+        const bool switchable = stable || (firstHint && r.open && !svooc);
         if (!canProbe || r.tail) r.reserved = false;
-        else if (stable && !r.reserved && !r.closing && !(r.open && svooc) && st.ready && !r.blocked &&
-                 (r.once || r.evidence || r.svooc.delivered) && r.svooc.take(now, r.stableSince)) {
+        else if (switchable && !r.reserved && !r.closing && !(r.open && svooc) && st.ready && !r.blocked &&
+                 (firstHint ? r.svooc.takeNow(now)
+                            : (r.once || r.evidence || r.svooc.delivered || hintRetry) &&
+                                  r.svooc.take(now, r.stableSince))) {
+            if (freshHint) r.voocHintUsedAt = hintAt;
             r.once = false;
             r.reserved = true;
             r.reserveUntil = now + PumpRoute::reserveMs;
         }
-        if (!ppsOk || r.reserved) r.pps.reserved = false;
+        if (!ppsOk || r.reserved || (r.pps.reserved && now >= r.pps.reserveUntil)) r.pps.reserved = false;
         else if (stable && !r.pps.reserved && !r.open && !r.closing && !supply.ppsDirty &&
-                 r.pps.slots.take(now, r.stableSince)) {
+                 (!st.exhausted || retryExhausted) && r.pps.slots.take(now, r.stableSince)) {
+            if (st.exhausted) r.pps.exhaustionRetried = true;
             r.pps.reserved = true;
             r.pps.reserveUntil = now + PumpRoute::reserveMs;
         }
@@ -572,12 +604,14 @@ private:
             f.usb.vbusUV >= PumpRoute::idleMinUV && f.usb.vbusUV <= PumpRoute::idleMaxUV;
         const bool idle = canProbe && quiet;
         const bool allowed = st.ready && !r.blocked && (r.reserved || !r.backoff || now >= r.retryAt);
-        // PPS in its retry slot, or where SUPERVOOC will not run, at once at
-        // 5 V; after a PPS session that failed, the fixed contract first
-        // where it can take over (pps_cp_rearm_ms is 0: no other hold-off).
-        const bool fixedFirst = r.pps.fellBack && s.fixedUA && now >= supply.backoffUntil && f.usb.iclUA &&
-            raiseAllowed(f);
-        const bool ppsMay = ppsOk && !r.reserved && (r.pps.reserved || (!(allowed && canProbe) && !fixedFirst));
+        // If neither PPS nor fixed PD raises VBUS, reopening immediately
+        // suspends the only working input every few seconds. At 5 V use the
+        // same retry budget as at 9 V, counted from the PPS failure.
+        // After a failed raise, let a due PPS slot precede another fixed retry.
+        const bool fixedFirst = s.fixedUA && !supply.backoffMs && f.usb.iclUA;
+        const bool eligible = ppsOk && !st.exhausted && !r.reserved && !(allowed && canProbe);
+        const bool ppsMay = r.pps.reserved || (eligible && (!r.pps.fellBackAt ||
+            (quiet && !fixedFirst && r.pps.slots.take(now, r.pps.fellBackAt))));
         const bool ppsIdle = ppsMay && quiet;
         // Within the same 3 s, a pump that may start once the cell side holds
         // its plan keeps the source at 5 V: 9 V would only delay it.
@@ -586,26 +620,38 @@ private:
         pumpFirst = unmeasured || (allowed && !r.tail && canProbe && now < gateAt + PumpRoute::openMs &&
             supply.path == Supply::Base && !idle) || (r.pps.waiting && now < r.pps.waitSince + PumpRoute::openMs);
         if (r.reserved && !idle && now < r.reserveUntil) return;
-        if (idle && allowed && !r.pps.reserved) { openSession(PumpWant::Svooc, s, now); return; }
+        if (idle && allowed && !r.pps.reserved) { openSession(PumpWant::Svooc, f, s, now); return; }
         r.reserved = false;
         if (r.pps.reserved && !ppsIdle && now < r.pps.reserveUntil) return;
-        if (ppsIdle) { openSession(PumpWant::Pps, s, now); return; }
+        if (ppsIdle) { openSession(PumpWant::Pps, f, s, now); return; }
         r.pps.reserved = false;
     }
-    void openSession(PumpWant::Kind kind, const Source &s, uint64_t now) {
+    // Oplus oplus_chg_vooc.c:2023-2065 gates PD switching on PD_SVOOC.
+    // For a usable PPS source require a local hint before taking D+/D-.
+    // A later missing indication must not tear down an admitted session.
+    bool validVoocHint(const Facts &f, uint64_t now) const {
+        return f.usb.voocHintAt > lastDetachAt && f.usb.voocHintAt <= now + f.usb.sleptMs;
+    }
+    bool voocCandidate(const Facts &f, uint64_t now) const {
+        const PumpRoute &r = supply.pump;
+        return !ppsApdo || (r.open && r.kind == PumpWant::Svooc) || validVoocHint(f, now);
+    }
+    void openSession(PumpWant::Kind kind, const Facts &f, const Source &s, uint64_t now) {
         PumpRoute &r = supply.pump;
         r.kind = kind;
         r.open = true;
         r.openedAt = now;
         r.acked = r.resulted = false;
         if (kind == PumpWant::Svooc) {
+            if (validVoocHint(f, now)) r.voocHintUsedAt = f.usb.voocHintAt;
             r.once = r.svooc.restore = false;
             if (s.brickId) r.brickIdTried = true;
             if (!s.dedicated && !r.evidence) r.guessTried = true;
             supply.path = Supply::Pump;
             return;
         }
-        r.pps.reserved = r.pps.waiting = r.pps.slots.restore = r.pps.fellBack = false;
+        r.pps.reserved = r.pps.waiting = r.pps.slots.restore = false;
+        r.pps.fellBackAt = 0;
         r.pps.started = r.pps.entered = r.pps.refused = false;
         supply.path = Supply::Pps;
     }
@@ -695,7 +741,7 @@ private:
             if (!sc.refused) { r.pps.entered = true; break; }
             // A refused request is the session's to end (ppsRefused); any
             // other refusal ends it here. Either way the fixed contract next.
-            r.pps.fellBack = true;
+            r.pps.fellBackAt = now;
             if (sc.steps[sc.failed].lever == PpsMv || sc.steps[sc.failed].lever == PpsMa) {
                 r.pps.refused = true;
                 r.pps.refusedMv = uint16_t(sc.steps[2].value); r.pps.refusedMa = uint16_t(sc.steps[3].value);
@@ -733,9 +779,9 @@ private:
     }
 
     // Why the pump is not in use, where it could be.
-    void pumpReason(const Facts &f, const Source &s) {
+    void pumpReason(const Facts &f, const Source &s, uint64_t now) {
         const PumpRoute &r = supply.pump;
-        if (!online || !f.pump.ready || !(s.dedicated || s.brickId || r.evidence)) return;
+        if (!online || !f.pump.ready || !(r.evidence || (voocCandidate(f, now) && (s.dedicated || s.brickId)))) return;
         Supply::Reason &why = supply.reason;
         if (supply.path == Supply::Pump) why = Supply::InUse;
         else if (r.tail) why = Supply::PumpDone;
@@ -834,7 +880,7 @@ private:
         // (buck_release) and restore the input votes.
         lastCharge = charging;
         lastCharge.durationMs += now - chargeStarted;
-        if (!attachmentEnded) nextAttachment(now);
+        if (!attachmentEnded) nextAttachment(now, f.usb.sleptMs);
         attachmentEnded = true;
         supply.unplug();
         if (cell.phase == Cell::Off) return false;
@@ -880,7 +926,7 @@ private:
             else r.once = true;
             r.backoff = false;
             r.failures = 0;
-            r.pps.fellBack = false;
+            r.pps.fellBackAt = 0;
         }
         cell.recharged = false;
         // The firmware's own charge timers can end a charge the AP wants:

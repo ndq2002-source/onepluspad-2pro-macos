@@ -317,6 +317,7 @@ struct Rig {
     std::vector<std::vector<uint8_t>> reports;
     std::vector<Collection> events;
     std::vector<NativeNote> notes;
+    unsigned boosts = 0;
     Rig() { nativeReset(r); }
     void take(const NativeOut &o) {
         for (unsigned i = 0; i < o.count; ++i) {
@@ -333,6 +334,7 @@ struct Rig {
             c[i] = NativeContact{pts[i].id, pts[i].palm, pts[i].px, pts[i].py};
         NativeOut o;
         nativeUpdate(r, c, n, kPanelW, kPanelH, o);
+        boosts += o.boost;
         take(o);
     }
     void lift(unsigned n = 2) { for (unsigned i = 0; i < n; ++i) frame({}); }
@@ -349,7 +351,26 @@ struct Rig {
 static void testTapAndDrag() {
     Rig rig;
     for (int i = 0; i < 4; ++i) rig.frame({{1, false, 1696, 1200}});
+    CHECK(rig.boosts == 1 && rig.reports.size() == 4 && rig.reports.front() == rig.reports.back());
     rig.lift();
+    CHECK(rig.boosts == 1);
+
+    Rig multi;
+    const InjectPoint a{1, false, 100, 100}, b{2, false, 150, 150};
+    multi.frame({a});
+    multi.frame({a, b});
+    multi.frame({b, a});
+    CHECK(multi.boosts == 2 && multi.reports.size() == 3);
+    multi.frame({a, {2, false, 151, 150}});
+    CHECK(multi.boosts == 3);
+    multi.frame({a});
+    CHECK(multi.boosts == 4);
+    multi.frame({{1, true, 100, 100}});
+    multi.frame({a});
+    CHECK(multi.boosts == 4);
+    multi.lift();
+    multi.frame({a});
+    CHECK(multi.boosts == 5);
     CHECK(rig.r.downs == 1 && rig.r.ups == 1 && rig.r.cancels == 0 && nativeIdle(rig.r));
     const auto t = rig.transitions();
     CHECK(t.size() == 2 && t[0] == std::make_pair(1u, true) && t[1] == std::make_pair(1u, false));

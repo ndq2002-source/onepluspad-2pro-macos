@@ -39,6 +39,10 @@
 #include "TouchInject.h"
 #include "TouchSpiTiming.h"
 #include "StylusHid.h"
+#include "RemoteWheel.h"
+#include "Wheel.h"
+#include "../../../common/hid/UsbHidDescriptors.h"
+extern "C" int proc_getcdhash(proc_t,unsigned char *);
 
 using namespace erhai;
 using namespace erhaitouch;
@@ -165,6 +169,24 @@ public:
 };
 OSDefineMetaClassAndStructors(ErhaiTouchScreenHID, IOHIDDevice)
 
+// The same relative pointer collection as Sm8750Dwc3, without a USB command endpoint.
+class ErhaiWheelHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(ErhaiWheelHID)
+public:
+    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
+        auto &d=sm8750_hid::kPointerDescriptor;
+        *out=IOBufferMemoryDescriptor::withBytes(d,sizeof d,kIODirectionNone);
+        return *out?kIOReturnSuccess:kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+    OSString *newProductString() const override { return OSString::withCString("Erhai Touch Wheel"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(sm8750_hid::kVendorId,32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x5457,32); } // TW
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(1,32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(2,32); }
+};
+OSDefineMetaClassAndStructors(ErhaiWheelHID,IOHIDDevice)
+
 class ErhaiTouchHID : public IOService {
     OSDeclareDefaultStructors(ErhaiTouchHID)
     Pin bus[4]{}, interrupt{};
@@ -276,10 +298,14 @@ class ErhaiTouchHID : public IOService {
     static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
     bool publishNative();
     void syncNativeScreen();
-    void deliverNative(const NativeOut &o);
+    ErhaiWheelHID *pointer = nullptr;
+    RemoteWheel wheel{};
+    IOReturn wheelAction(uint64_t,bool,bool);
+    bool deliverNative(const NativeOut &o);
     void publishNativeProps();
     void processContacts(const InjectPoint *pts, unsigned count);
     void cancelAllTouches();
+    void invalidateWheel();
     void playInject();
     void kickWorker() {
         if (irqPin.ok) sm8750irq::kick(&irqPin.s->gen[irqPin.slot]);
@@ -431,6 +457,11 @@ public:
                                   void *p3, void *p4) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override {
+        // A retained service may receive setProperties after stop.
+        if (screenLock) IOLockFree(screenLock);
+        IOService::free();
+    }
 };
 OSDefineMetaClassAndStructors(ErhaiTouchHID, IOService)
 
@@ -708,7 +739,8 @@ int ErhaiTouchHID::injectWrite(const char *text, unsigned len) {
     return 0;
 }
 
-void ErhaiTouchHID::deliverNative(const NativeOut &o) {
+bool ErhaiTouchHID::deliverNative(const NativeOut &o) {
+    bool success=true;
     for (unsigned i = 0; i < o.count; ++i) {
         IOBufferMemoryDescriptor *owned = nullptr;
         IOBufferMemoryDescriptor *report = screenReportBuf;
@@ -727,6 +759,7 @@ void ErhaiTouchHID::deliverNative(const NativeOut &o) {
         const IOReturn rc = !report ? kIOReturnNoMemory : target ? target->handleReport(report) : kIOReturnOffline;
         if (target) target->release();
         OSSafeReleaseNULL(owned);
+        if (rc!=kIOReturnSuccess) success=false;
         if (rc == kIOReturnOffline) {
             __atomic_add_fetch(&nativeDropped, 1u, __ATOMIC_RELAXED);
             continue;
@@ -736,9 +769,22 @@ void ErhaiTouchHID::deliverNative(const NativeOut &o) {
             IOLog("ErhaiTouch: native handleReport %#x\n", rc);
     }
     if (o.noteCount) publishNativeProps();
+    return success;
+}
+
+void ErhaiTouchHID::invalidateWheel() {
+    if (!pointer) return;
+    IOLockLock(screenLock);
+    bool revoked=wheel.invalidate();
+    IOLockUnlock(screenLock);
+    if (revoked) setProperty("ErhaiStroke",0ULL,64);
 }
 
 void ErhaiTouchHID::cancelAllTouches() {
+    IOLockLock(screenLock);
+    wheel=RemoteWheel{};
+    IOLockUnlock(screenLock);
+    if (pointer) setProperty("ErhaiStroke",0ULL,64);
     contactsDown = false;
     if (!screen) return;
     NativeOut no;
@@ -757,11 +803,35 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         nc[outCount++] = NativeContact{uint8_t(id), pts[i].palm, pts[i].px, pts[i].py};
     }
     contactsDown = outCount != 0;
-    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
     if (!screen) return;
+    if (pointer) {
+        IOLockLock(screenLock);
+        uint64_t previous=wheel.token;
+        bool ending=!outCount && wheel.phase==RemoteWheel::Captured;
+        bool empty=!wheel.pending;
+        wheel.frame(nc,outCount,__atomic_load_n(&rotation.requested,__ATOMIC_RELAXED),mach_absolute_time(),nowMs());
+        uint64_t current=wheel.token;
+        bool suppress=wheel.suppress(), cancel=wheel.phase==RemoteWheel::Cancel;
+        bool notify=ending || (empty && wheel.pending);
+        IOLockUnlock(screenLock);
+        if (previous!=current) setProperty("ErhaiStroke",current,64);
+        if (cancel) {
+            NativeOut end;
+            nativeCancel(nativeRouter,end);
+            bool ok=deliverNative(end) && end.count==2;
+            IOLockLock(screenLock);
+            if (ok) wheel.phase=RemoteWheel::Captured;
+            else wheel.abandon();
+            IOLockUnlock(screenLock);
+            if (!ok) return;
+        }
+        if (notify) messageClients(kIOMessageServicePropertyChange);
+        if (suppress) return;
+    }
     NativeOut no;
     nativeUpdate(nativeRouter, nc, outCount, height, width, no);
-    deliverNative(no);
+    if (no.boost) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (!deliverNative(no)) invalidateWheel();
 }
 
 void ErhaiTouchHID::playInject() {
@@ -841,8 +911,54 @@ IOReturn ErhaiTouchHID::requestRotation(uint64_t degrees) {
     return published ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+// Private build: pin the signed arm64 helper, not its path or process name.
+// No command supplies a delta, button state, key or pointer position.
+IOReturn ErhaiTouchHID::wheelAction(uint64_t stamp,bool claim,bool reverse) {
+    static constexpr unsigned char expected[]={
+        0x82,0xc9,0x41,0x7e,0xc1,0x0a,0xe5,0x25,0x9d,0x4c,0x79,0x85,0xe3,0x21,0x89,0x3a,0xb5,0x7a,0xec,0x34};
+    unsigned char digest[sizeof expected];
+    if (callerPrivilege(current_task())!=CallerPrivilege::Console ||
+        proc_getcdhash(current_proc(),digest) || memcmp(digest,expected,sizeof expected))
+        return kIOReturnNotPrivileged;
+    if (!screenLock) return kIOReturnOffline;
+    int pid=proc_selfpid();
+    IOLockLock(screenLock);
+    bool live=pointer && !__atomic_load_n(&stopping,__ATOMIC_ACQUIRE) && !shouldSleep() &&
+        wheel.angle==__atomic_load_n(&rotation.requested,__ATOMIC_RELAXED);
+    bool granted=live && claim && wheel.claim(stamp,pid,nowMs());
+    int steps=live && !claim ? wheel.take(stamp,pid) : 0;
+    auto *device=steps?pointer:nullptr;
+    if (device) device->retain();
+    IOLockUnlock(screenLock);
+    if (!device) return granted?kIOReturnSuccess:kIOReturnNotReady;
+    bool ok=wheelReports(reverse ? -steps : steps,[&](const auto &bytes){
+        auto *report=IOBufferMemoryDescriptor::withBytes(bytes,sizeof bytes,kIODirectionNone);
+        if (!report) return false;
+        bool sent=device->handleReport(report)==kIOReturnSuccess;
+        report->release();
+        return sent;
+    });
+    device->release();
+    if (!ok) {
+        IOLockLock(screenLock);
+        if (stamp==wheel.token) wheel.abandon();
+        IOLockUnlock(screenLock);
+    }
+    return ok?kIOReturnSuccess:kIOReturnIOError;
+}
+
 IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
     auto *dict = OSDynamicCast(OSDictionary, properties);
+    if (dict) {
+        auto *claim=dict->getObject("ErhaiWheelClaim");
+        auto *reverse=dict->getObject("ErhaiWheelTakeReversed");
+        auto *take=dict->getObject("ErhaiWheelTake");
+        if (claim || reverse || take) {
+            auto *value=OSDynamicCast(OSNumber,claim ? claim : reverse ? reverse : take);
+            if (!value || dict->getCount()!=1) return kIOReturnBadArgument;
+            return wheelAction(value->unsigned64BitValue(),claim!=nullptr,reverse!=nullptr);
+        }
+    }
     if(dict && dict->getObject("ErhaiPenType")){
         auto *type=OSDynamicCast(OSNumber,dict->getObject("ErhaiPenType"));
         if(!type || dict->getCount()!=1)return kIOReturnBadArgument;
@@ -960,6 +1076,7 @@ bool ErhaiTouchHID::report() {
     for (unsigned i=0; i<65; ++i) sum+=frame[i];
     if (sum) {
         ++badChecksums;
+        invalidateWheel();
         return true;
     }
     if(penActive){
@@ -1023,10 +1140,20 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
         self->kickWorker();
         break;
     case kIOMessageSystemWillNotSleep:
-    case kIOMessageSystemHasPoweredOn:
+    case kIOMessageSystemWillPowerOn:
+    case kIOMessageSystemHasPoweredOn: {
+        void *stale = nullptr;
         __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
+        if (self->screenLock) {
+            IOLockLock(self->screenLock);
+            stale = self->pendingSleepRef;
+            self->pendingSleepRef = nullptr;
+            IOLockUnlock(self->screenLock);
+        }
+        if (stale) acknowledgeSleepWakeNotification(stale);
         self->kickWorker();
         break;
+    }
     default:
         break;
     }
@@ -1220,9 +1347,16 @@ void ErhaiTouchHID::releaseBus() {
         IOLockUnlock(screenLock);
         if (old) { old->terminate(kIOServiceSynchronous); old->release(); }
     }
+    ErhaiWheelHID *oldPointer=nullptr;
+    if (screenLock) {
+        IOLockLock(screenLock);
+        oldPointer=pointer;
+        pointer=nullptr;
+        IOLockUnlock(screenLock);
+    }
+    if (oldPointer) { oldPointer->terminate(kIOServiceSynchronous); oldPointer->release(); }
     OSSafeReleaseNULL(screenReportBuf);
     OSSafeReleaseNULL(penReportBuf);
-    if (screenLock) { IOLockFree(screenLock); screenLock = nullptr; }
     if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
     if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
     if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
@@ -1284,15 +1418,27 @@ bool ErhaiTouchHID::start(IOService *provider) {
     nativeReset(nativeRouter);
     setProperty(PAT_PROPERTY, 0ULL, 32);
     setProperty("Built-In",true);
-    if (!IOService::start(provider)) { releaseBus(); return false; }
+    screenLock = IOLockAlloc();
+    if (!screenLock || !IOService::start(provider)) { releaseBus(); return false; }
     pen=new ErhaiStylusHID;
     if(!pen || !pen->init()){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
     if(!pen->attach(this)){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
     if(!pen->start(this)){pen->detach(this);OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
     pen->registerService();
+    if (!injectEnabled) {
+        auto *device=new ErhaiWheelHID;
+        if (device && device->init() && device->attach(this)) {
+            if (device->start(this)) {
+                device->registerService();
+                IOLockLock(screenLock);
+                pointer=device;
+                IOLockUnlock(screenLock);
+                device=nullptr;
+            } else device->detach(this);
+        }
+        OSSafeReleaseNULL(device);
+    }
 
-    screenLock = IOLockAlloc();
-    if (!screenLock) { releaseBus(); IOService::stop(provider); return false; }
     if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
         eventPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching,
                                                             eventServicePublished, this, nullptr);

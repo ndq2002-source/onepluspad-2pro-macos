@@ -42,7 +42,10 @@ int main(void)
     assert(erhai_battery_receive(&b, r, 24) == PbmSetDone && b.last_set_result == 7 && !b.sets_ok);
     pbat_put32(r+8, PBM_OP_NOTIFY); pbat_put32(r+4, PBM_TYPE_NOTIFY);
     assert(erhai_battery_receive(&b, r, 12) == PbmIgnored);
+    pbat_put32(r+12, 0x56);
+    assert(erhai_battery_receive(&b, r, 15) == PbmIgnored);
     assert(erhai_battery_receive(&b, r, 16) == PbmNotified);
+    assert(b.last_notification == PBM_NOTIFY_PD_SVOOC);
     pbat_put32(r+8, ERHAI_READ_PDOS); pbat_put32(r+4, PBM_TYPE_REQUEST);
     pbat_put32(r+524, 20);
     pbat_put32(r+20, (100 << 10) | 300); pbat_put32(r+24, (180 << 10) | 200);

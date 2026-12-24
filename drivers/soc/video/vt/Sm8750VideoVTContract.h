@@ -292,6 +292,16 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
   delete incoming;
   return matched;
 }
+struct SampleStorage {
+  void *(*allocate)(uint32_t);
+  void (*release)(void *,uint32_t);
+  uint8_t *data = nullptr;
+  uint32_t size = 0;
+  SampleStorage(void *(*a)(uint32_t),void (*f)(void *,uint32_t)) : allocate(a),release(f) {}
+  SampleStorage(const SampleStorage &) = delete;
+  SampleStorage &operator=(const SampleStorage &) = delete;
+  ~SampleStorage() { if (data) release(data,size); }
+};
 struct InputReport {
   int64_t token = 0;
   bool hasToken = false, transportReject = false;
@@ -299,6 +309,8 @@ struct InputReport {
   codec::Picture picture;
   uint32_t parameterType = 0, bytes = 0;
   const uint8_t *data = nullptr;
+  avc::AuSpan auSpans[avc::kMaxGroupedAus] = {};
+  uint32_t auCount = 0;
   Placement at;           // a dtil's
   uint8_t canvas[16] = {};
   const char *decision = "frame-parameter";
@@ -312,7 +324,7 @@ inline bool paramPair(const uint8_t *m, uint32_t n, uint32_t key, uint32_t type,
 }
 // dfrm names its frame ,frm; dtil (ParavirtualizedVideoDecoder_DecodeTile, 26C5035r 0x196e1275c) names its tile ,til and adds
 // the crop (,tco ,tcd), the canvas's UUID (,uui) and the crop's place in it (,opb).
-inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, bool tile = false) {
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, bool tile = false, SampleStorage *storage = nullptr) {
   r = InputReport{};
   const uint32_t tokenKey = tile ? vtwire::cc(",til") : vtwire::cc(",frm");
   if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,tokenKey,r.token))) return false;
@@ -370,7 +382,40 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) &&
         (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) || !sampleFormat(atom,*cfg))) return false;
     r.decision = "sample-not-qualified";
-    if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
+    bool grouped = false;
+    if (cfg->isAvc() && r.bytes > 4 && r.bytes <= kMaxAuBytes && vtwire::be32(r.data) == r.bytes - 4) {
+      uint32_t width = 0;
+      avc::delimiter(r.data + 4,r.bytes - 4,width);
+      if (width) {
+        avc::AuSpan *spans = tile ? nullptr : r.auSpans;
+        uint32_t *spanCount = tile ? nullptr : &r.auCount;
+        const auto size = avc::groupedLengths(r.data,r.bytes,cfg->avc,nullptr,kMaxAuBytes,spans,spanCount);
+        if (!size || !storage || storage->data) {
+          r.auCount = 0;
+          r.decision = "avc-group-invalid";
+          avc::accessUnit(r.data,r.bytes,cfg->avc,nullptr,&r.decision);
+          return false;
+        }
+        storage->size = size;
+        storage->data = static_cast<uint8_t *>(storage->allocate(size));
+        if (!storage->data) { r.auCount = 0; r.decision = "no-memory"; return false; }
+        if (avc::groupedLengths(r.data,r.bytes,cfg->avc,storage->data,size,spans,spanCount) != size) {
+          r.auCount = 0;
+          return false;
+        }
+        r.data = storage->data;
+        r.bytes = size;
+        if (tile) { r.auSpans[0] = avc::AuSpan{0, size}; r.auCount = 1; }
+        grouped = true;
+      }
+    }
+    if (!grouped) {
+      r.auSpans[0] = avc::AuSpan{0, r.bytes};
+      r.auCount = 1;
+    }
+    for (uint32_t i = 0; i < r.auCount; ++i) {
+      if (!codec::accessUnit(r.data + r.auSpans[i].offset,r.auSpans[i].bytes,*cfg,&r.picture,&r.decision)) return false;
+    }
   } else if (!sample(r.data,r.bytes)) return false;
   r.decision = "accept"; return true;
 }

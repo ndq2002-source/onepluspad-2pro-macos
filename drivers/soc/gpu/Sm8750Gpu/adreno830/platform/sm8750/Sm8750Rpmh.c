@@ -597,7 +597,9 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
         if (!rc && !response)
             rc = wr_checked(c, at + 8, cmds[i].data);
     }
-    if (!rc)
+    /* Linux rpmh-rsc.c __tcs_buffer_write requests read completion via
+     * MSGID.RESP_REQ alone. Leave the idle slot's WAIT untouched. */
+    if (!rc && !response)
         rc = wr_checked(c, base + l.wait, wait_mask);
     if (!rc)
         rc = wr_checked(c, base + l.enable, all);
@@ -633,12 +635,19 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     const uint32_t failed_step = r->step;
     r->step = Sm8750RpmhStepCleanup;
     if (wr_checked(c, base + l.control, Sm8750RpmhAmcEnable) || wr_checked(c, base + l.control, 0) ||
-        wr_checked(c, base + l.enable, 0) || wr_checked(c, base + l.wait, 0))
+        wr_checked(c, base + l.enable, 0) || (!response && wr_checked(c, base + l.wait, 0)))
         return restore_irq(c, bit, irq, Sm8750RpmhIoError);
     if (!rc) {
         wr(c, RscIrqClear, bit);
-        if (rd(c, RscIrqStatus) & bit)
+        /* As in Linux rpmh-rsc.c, a fresh read reply precedes W1C. A still
+         * pending slot is excluded at selection and checked again before trigger. */
+        const uint32_t pending = response ? 0 : (rd(c, RscIrqStatus) & bit);
+        if (pending) {
+            r->reg = RscIrqStatus;
+            r->value = pending;
+            r->expect = 0;
             return restore_irq(c, bit, irq, Sm8750RpmhIoError);
+        }
     }
     r->step = rc ? failed_step : (uint32_t)Sm8750RpmhStepDone;
     rc = restore_irq(c, bit, irq, rc);

@@ -282,6 +282,7 @@ const CoreLine *gBorrower;     // who takes the line's entries while the control
 // state machine and the request. QSCRATCH writes ask it too (qsWrite).
 IOLock *gSleepLock;
 UsbSleep gSleep;
+constinit DpClockHold gDpClocks;
 enum : uint32_t { kAskNone = 0, kAskOff = 1, kAskOn = 2 };
 uint32_t gSleepAsk = kAskNone, gSleepSeq, gSleepDone;
 bool qsWrite(uint32_t offset, uint32_t value);
@@ -1094,15 +1095,17 @@ bool glueClocked()
 // and written after the wake. True when written now.
 bool qsWrite(uint32_t offset, uint32_t value)
 {
-  const bool clocked = glueClocked();
   IOLockLock(gSleepLock);
+  const bool clocked = glueClocked();
   const bool now = gSleep.qscratchWrite(offset, value, clocked);
-  IOLockUnlock(gSleepLock);
+  const auto state = gSleep.state();
   if (now) {
     wr32(gQs.va + offset, value);
     dsb();
-  } else {
-    note("QSCRATCH %#x = %08x not written now (%s, glue %s): recorded for the wake", offset, value, sleepStateName(gSleep.state()),
+  }
+  IOLockUnlock(gSleepLock);
+  if (!now) {
+    note("QSCRATCH %#x = %08x not written now (%s, glue %s): recorded for the wake", offset, value, sleepStateName(state),
          clocked ? "clocked" : "NOT clocked");
   }
   return now;
@@ -2004,6 +2007,9 @@ bool sleepStep()
   gSleepAsk = kAskNone;
   if (ask == kAskOff) {
     const bool halt = gSleep.off(true);
+    // off() has closed admission. A later release may leave clocks on
+    // for this sleep, but cannot expose a new owner to this down sequence.
+    const bool keepCombo = gDpClocks.held();
     const uint32_t n = gSleep.sleeps();
     IOLockUnlock(gSleepLock);
     if (halt && gResumeReady) {
@@ -2015,13 +2021,13 @@ bool sleepStep()
       SleepPowerResult down;
       if (halted) {
         SleepPowerHal ph;
-        down = sleepPowerDown(ph);
+        down = sleepPowerDown(ph, keepCombo);
       } else {
         gHal.note("sleep %u: halt timed out (DSTS %08x DCTL %08x GEVNTCOUNT %08x): clocks left on",
                   n, gHal.rd(DSTS), gHal.rd(DCTL), gHal.rd(GEVNTCOUNT));
       }
-      gHal.note("sleep %u: disconnected; endpoints and NCM session retired; halt %u; clocks off %u (%u gated) gdsc collapsed %u (%u/%u)",
-                n, halted, down.clocksOff, down.branchesGated, down.gdscCollapsed, down.gdscsCollapsed, kSleepGdscCount);
+      gHal.note("sleep %u: disconnected; endpoints and NCM session retired; halt %u; clock gating ok %u (%u gated, DP hold %u) retention ok %u (%u/%u)",
+                n, halted, down.clocksOff, down.branchesGated, keepCombo, down.gdscCollapsed, down.gdscsCollapsed, kSleepGdscCount);
     }
     IOLockLock(gSleepLock);
     gSleepDone = seq;
@@ -2072,11 +2078,13 @@ bool sleepStep()
 }
 
 // Before the takeover: a system sleep that came first (sm8750-usb-delay) is waited out.
-void waitAwake()
+void waitAwake(bool reclaim = false)
 {
   IOLockLock(gSleepLock);
   if (!gSleep.takeoverMayRun()) note("takeover: waiting for the wake (a system sleep came first)");
   while (!gSleep.takeoverMayRun()) IOLockSleep(gSleepLock, &gSleep, THREAD_UNINT);
+  // A concurrent off must queue behind reclaim before its first register read.
+  if (reclaim) gRunning = true;
   IOLockUnlock(gSleepLock);
 }
 
@@ -2086,7 +2094,6 @@ void waitAwake()
 // core's power domain and clocks and, only when they read on, runs the whole takeover again (Sm8750UsbHost has put the core back in
 // device mode first). Without sm8750-usb-handoff nothing of this runs and the platform function answers unsupported.
 volatile uint32_t gHandoffState = kHoOff, gHandoffAsk = kAskState;
-IOLock *gHandoffLock;   // an ask and the USB thread's taking of a release: a cancel finds the release either pending or releasing
 uint32_t gHandoffReleases, gHandoffReclaims;
 
 void handoffSet(uint32_t state)
@@ -2158,10 +2165,41 @@ bool repeaterMode(bool host)
   return ok && tuned;
 }
 
+// Both sides of a loan share the PM lock. An off may be queued before
+// sleepStep changes the state or while the worker is halting the gadget.
+bool loanAwake()
+{
+  return gSleepAsk == kAskNone && gSleep.state() == SleepState::awake;
+}
+
+// Same always-on words as probeClocks. Never read the gated combo PHY.
+template <class Hal>
+bool samplePhy(Hal &hw, PhySample &out)
+{
+  using namespace sm8750hw;
+  const auto state = __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE);
+  if (!loanAwake() || (state != kHoDevice && state != kHoReleased)) return false;
+  out = {state, hw.gcc(kGccUsb3PhyGdsc), hw.gcc(kGccUsb3PhyAux), hw.gcc(kGccUsb3PhyComAux),
+         hw.gcc(kGccUsb3PhyPipe), hw.tcsrUsb3()};
+  return true;
+}
+
+void workerRunning(bool running)
+{
+  IOLockLock(gSleepLock);
+  gRunning = running;
+  if (!running && gSleepAsk == kAskOff) {
+    gSleepAsk = kAskNone;
+    gSleep.off(false);
+    gSleepDone = gSleepSeq;
+    IOLockWakeup(gSleepLock, &gSleepDone, false);
+  }
+  IOLockUnlock(gSleepLock);
+}
+
 bool handoffRelease()
 {
   using namespace dwc3;
-  gRunning = false;
   const bool halted = gGadget.halt(100);
   if (!halted) {
     note("usb-a2b release REFUSED: device did not halt; host cannot borrow");
@@ -2195,9 +2233,10 @@ void handoffPark()
       gHandoffReclaims++;
       gIrqLine.disable();
       __atomic_store_n(&gBorrower, nullptr, __ATOMIC_RELEASE);
-      waitAwake();   // a system sleep while the controller was lent: the takeover waits for the wake
+      waitAwake(true);   // a system sleep while the controller was lent: the takeover waits for the wake
       if (!glueClocked()) {
         note("hand-off: reclaim %u: the core's power domain or clocks read off: no takeover (idle until asked again)", gHandoffReclaims);
+        workerRunning(false);
         handoffSet(kHoFailed);
         continue;
       }
@@ -2218,10 +2257,10 @@ void handoffPark()
         }
       }
       if ((gArgs.smmu != 2 || identityVerify()) && takeover(false)) {
-        gRunning = true;
         handoffSet(kHoDevice);
         return;
       }
+      workerRunning(false);
       note("hand-off: the takeover after the reclaim failed: idle until asked again");
       handoffSet(kHoFailed);
       continue;
@@ -2322,7 +2361,7 @@ void usbThread(void *prepared, wait_result_t)
     handoffPark();
   }
   if (gArgs.handoff) handoffSet(kHoDevice);
-  gRunning = true;
+  workerRunning(true);
   if (gArgs.cold == cold::Mode::inherited || !gArgs.coldWait) {
     gHal.note("cold: no link watch (%s)", gArgs.cold == cold::Mode::inherited ? "sm8750-usb-cold=0" : "sm8750-usb-cold-wait=0");
   } else {
@@ -2360,7 +2399,7 @@ void usbThread(void *prepared, wait_result_t)
         const bool ok = coldRestart(sim, why);
         lastReport = nowNs();
         if (!ok) {
-          gRunning = false;
+          workerRunning(false);
           if (!gArgs.handoff) {
             note("cold restart: no takeover went through; the controller is left as it is for the rest of the boot");
             return;
@@ -2374,14 +2413,16 @@ void usbThread(void *prepared, wait_result_t)
     }
     // The hand-off (sm8750-usb-handoff=1): a release only while awake; an ask it cannot act on is dropped.
     if (gArgs.handoff && __atomic_load_n(&gHandoffAsk, __ATOMIC_ACQUIRE) != kAskState) {
-      IOLockLock(gHandoffLock);
+      IOLockLock(gSleepLock);
       const uint32_t ask = handoffTake();
-      const bool release = gSleep.state() == SleepState::awake &&
+      const bool release = loanAwake() &&
                            handoffDecide(__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE), ask) == HandoffDo::release;
       if (release) handoffSet(kHoReleasing);
-      IOLockUnlock(gHandoffLock);
+      IOLockUnlock(gSleepLock);
       if (release) {
-        if (!handoffRelease()) { handoffPark(); continue; }
+        const bool released = handoffRelease();
+        workerRunning(false);
+        if (!released) { handoffPark(); continue; }
         handoffPark();
         lastReport = nowNs();
         continue;
@@ -2697,6 +2738,24 @@ OSDefineMetaClassAndStructors(Sm8750Dwc3, IOService)
 IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                          void *param4)
 {
+  if (functionName && functionName->isEqualTo(kDpClocksFunction)) {
+    if (!param1 || !gSleepLock) return kIOReturnNotReady;
+    IOLockLock(gSleepLock);
+    SleepPowerHal hw;
+    const bool ok = gDpClocks.update(*static_cast<const DpClocksRequest *>(param1), hw, loanAwake(),
+                                   __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE),
+                                   __atomic_load_n(&gHandoffAsk, __ATOMIC_ACQUIRE));
+    IOLockUnlock(gSleepLock);
+    return ok ? kIOReturnSuccess : kIOReturnNotReady;
+  }
+  if (functionName && functionName->isEqualTo(kPhySampleFunction)) {
+    if (!param1 || !gSleepLock) return kIOReturnNotReady;
+    IOLockLock(gSleepLock);
+    SleepPowerHal hw;
+    const bool sampled = samplePhy(hw, *static_cast<PhySample *>(param1));
+    IOLockUnlock(gSleepLock);
+    return sampled ? kIOReturnSuccess : kIOReturnNotReady;
+  }
   if (functionName && functionName->isEqualTo(kDomainFunction)) {
     auto *info = static_cast<DomainInfo *>(param1);
     if (!info || info->version != 1 || gArgs.smmu != 2) return kIOReturnUnsupported;
@@ -2725,9 +2784,9 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
   // Only an ask the thread can act on now is left for it: a release asked while the takeover still runs, or during a system sleep,
   // is not kept for later (the caller may have changed its mind by then, and nobody would reclaim). "state" and "cancel" withdraw a
   // pending ask; a release the thread already took is waited out on a cancel, so the caller sees released or unsafe and acts on it.
-  IOLockLock(gHandoffLock);
+  IOLockLock(gSleepLock);
   if (ask == kAskState || ask == kAskCancel) __atomic_store_n(&gHandoffAsk, uint32_t(kAskState), __ATOMIC_RELEASE);
-  const bool awake = gSleep.state() == SleepState::awake;
+  const bool awake = loanAwake();
   const uint32_t now = __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE);
   bool wait = ask == kAskCancel && now == kHoReleasing;
   if ((ask != kAskRelease || awake) && handoffDecide(now, ask) != HandoffDo::nothing) {
@@ -2736,7 +2795,7 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
     gWake.kick();
     wait = true;
   }
-  IOLockUnlock(gHandoffLock);
+  IOLockUnlock(gSleepLock);
   if (!wait) {
     if (state) *state = __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE);
     return kIOReturnSuccess;
@@ -2784,8 +2843,7 @@ bool Sm8750Dwc3::start(IOService *provider)
   setProperty("sm8750-usb", gArgs.level, 32);
   gLock = IOLockAlloc();
   gSleepLock = IOLockAlloc();   // the sleep guard: QSCRATCH writes (the takeover, a monitor poke) and setPowerState
-  gHandoffLock = IOLockAlloc();
-  if (!gLock || !gSleepLock || !gHandoffLock) return false;
+  if (!gLock || !gSleepLock) return false;
   stage(1, "probe: GCC and TCSR (read only)");
   if (!probeClocks()) { stage(-1, "probe: GCC map"); return true; }
   if (gCoreClocked) {
@@ -2902,6 +2960,9 @@ IOReturn Sm8750Dwc3::setPowerState(unsigned long state, IOService *)
   if (!gSleepLock) return sm8750power::kAckNow;
   IOLockLock(gSleepLock);
   if (state == sm8750power::kOff) {
+    // A loan requested for the old connection must not survive suspend.
+    uint32_t release = kAskRelease;
+    __atomic_compare_exchange_n(&gHandoffAsk, &release, uint32_t(kAskState), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     if (!gRunning) {
       gSleep.off(false);
       IOLockUnlock(gSleepLock);
@@ -2923,7 +2984,10 @@ IOReturn Sm8750Dwc3::setPowerState(unsigned long state, IOService *)
     if (!done) note("sleep: the USB thread did not answer within 500 ms (it acts at its next pass)");
     return sm8750power::kAckNow;
   }
-  if (gSleep.state() == SleepState::awake) {   // the power tree's first on
+  // A wake can overtake an unconsumed off after the PM wait expires.
+  // sleepStep takes the request and changes state under this same lock.
+  if (gSleepAsk == kAskOff) gSleepAsk = kAskNone;
+  if (gSleep.state() == SleepState::awake) {
     IOLockUnlock(gSleepLock);
     return sm8750power::kAckNow;
   }
@@ -2931,6 +2995,18 @@ IOReturn Sm8750Dwc3::setPowerState(unsigned long state, IOService *)
     gSleep.on(true);
     IOLockWakeup(gSleepLock, &gSleep, false);
     IOLockUnlock(gSleepLock);
+    // A released controller has no running device worker. Queue DP
+    // discovery after dropping the sleep lock, without waiting for AUX.
+    if (__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE) == kHoReleased &&
+        __atomic_load_n(&gHandoffAsk, __ATOMIC_ACQUIRE) == kAskState) {
+      auto *match = IOService::serviceMatching("Sm8750Dp");
+      auto *dp = match ? IOService::copyMatchingService(match) : nullptr;
+      OSSafeReleaseNULL(match);
+      if (dp) {
+        dp->callPlatformFunction(kDpResumeFunction, false, nullptr, nullptr, nullptr, nullptr);
+        dp->release();
+      }
+    }
     return sm8750power::kAckNow;
   }
   gSleepAsk = kAskOn;

@@ -30,7 +30,10 @@
 #include <sys/sysctl.h>
 #include <vm/memory_types.h>
 #include "DpuFlip.h"
+#include "Sm8750DpFrames.h"
 #include "DpuFlipKernel.h"
+#include "Sm8750DpuDpIrq.h"
+#include "Sm8750DpDma.h"
 #include "Sm8750Irq.h"
 #include <Sm8750SmmuLock.h>
 
@@ -156,6 +159,7 @@ bool listPages(IOMemoryDescriptor *md, uint64_t *pages, unsigned max, unsigned *
 // ------------------------------------------------------------------------------------------------------------- the Hw
 IOSimpleLock *volatile gIntrLock = nullptr;
 Sm8750DpuVsyncCallback gVsyncCallback = nullptr;
+constinit DpIrqSlot gDpIrq;
 void *gVsyncContext = nullptr;
 volatile uint64_t gVsyncTimeAbs = 0;
 volatile uint64_t gVsyncSeq = 0;
@@ -465,21 +469,77 @@ const OSSymbol *volatile gSymbol;
 const OSSymbol *volatile gVsyncSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
+bool gColdPaused;                  // under gIntrLock: MDSS powered off by coldSleep()
+bool gColdMaskedLine;              // under gIntrLock: SPI 83 masked for coldSleep()
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
+
+// Empty leaf tables stay pinned for the lifetime of the primary root.
+// No external frame is mapped by this reservation. Never change SMR/S2CR.
+constinit dp::DmaArena gDpArena;
+IOBufferMemoryDescriptor *gDpTables;
+SmmuSurvey gDpRoutes{};
+IOMemoryMap *gDpFormat;
+
+SmmuSurvey dpRoutes(uintptr_t base)
+{
+  return surveySmmu(1, [base](uint32_t off) {
+    return off < dp::kDmaPage ? gHw.smmuRd(off) :
+           base && off < 2 * dp::kDmaPage ? rd32(base + (off - dp::kDmaPage)) : UINT32_MAX;
+  });
+}
+
+void reserveDpDma(const SmmuSurvey &survey, const smmu::BankPlan &plan, const smmu::Tables &primary)
+{
+  if (gDpArena.ready()) return;
+  auto *format = mapIo(kSmmu + dp::kDmaPage, dp::kDmaPage);
+  if (!format) return;
+  const uintptr_t base = format->getVirtualAddress();
+  if (!base || !dp::sharedRoute(survey, dpRoutes(base), plan)) {
+    format->release();
+    return;
+  }
+  uint64_t pa = 0;
+  if (!gHw.contiguous(gDpTables, dp::kDmaTableBytes, &pa) ||
+      !gDpArena.reserve(primary, plan, static_cast<uint64_t *>(gDpTables->getBytesNoCopy()), pa, cleanRange)) {
+    if (gDpTables) gDpTables->release();
+    gDpTables = nullptr;
+    format->release();
+    return;
+  }
+  gDpRoutes = survey;
+  gDpFormat = format;
+}
 
 void KernelHw::handler(void *context)
 {
   const uint64_t irqTs = mach_absolute_time();
   KernelHw *h = static_cast<KernelHw *>(context);
-  const uint32_t bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
-                                         [h](uint64_t pa, uint32_t v) { wr32(h->mdss + uintptr_t(pa - kMdss), v); });
+  // Keep the pending snapshot and its owner together. An interrupt
+  // predating lock allocation cannot have an installed child.
+  auto *parent = __atomic_load_n(&gIntrLock, __ATOMIC_ACQUIRE);
+  if (parent) IOSimpleLockLock(parent);
+  if (gColdPaused) {
+    if (parent) IOSimpleLockUnlock(parent);
+    return;
+  }
+  const flip::DpIrq child{[](void *) { return gDpIrq.dispatch(); }, nullptr};
+  const auto result = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
+                                         [h](uint64_t pa, uint32_t v) { wr32(h->mdss + uintptr_t(pa - kMdss), v); },
+                                         parent ? child : flip::DpIrq{});
   dsb();
+  if (parent) IOSimpleLockUnlock(parent);
+  const uint32_t bits = result.dpu;
   if (bits) {
     __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
     if (bits & flip::kVsyncIntf1) {
       IOSimpleLock *lock = __atomic_load_n(&gIntrLock, __ATOMIC_ACQUIRE);
       if (lock) IOSimpleLockLock(lock);
+      if (gColdPaused) {
+        if (lock) IOSimpleLockUnlock(lock);
+        return;
+      }
       const uint64_t seq = gVsyncSeq + 1;
       gVsyncSeq = seq;
       gVsyncTimeAbs = irqTs;
@@ -496,7 +556,7 @@ void KernelHw::handler(void *context)
     h->waiter.kick();
     return;
   }
-  if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
+  if (result.stray() && h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
 }
 
 // The boot loader's table memory for the walk of a bank it translates (sm8750-dpu-smmu=3): pages mapped on demand, read only.
@@ -579,6 +639,8 @@ IOLock *flipTransactionLock()
   return lock;
 }
 
+#include "DpuDpFrames.inc"
+
 void flipInvalidateCleanEpochs()
 {
   gFlipper.invalidateCleanEpochs();
@@ -605,6 +667,35 @@ void flipPanelBegin()
     });
     IOLockUnlock(lock);
   }
+}
+
+// Called after flipPanelBegin has barred new children under the same lock.
+bool flipDpActive()
+{
+  bool active = false;
+  gHw.withIntrLock([&] { active = gDpIrq.occupied(); });
+  return active;
+}
+
+void flipColdBegin()
+{
+  gHw.withIntrLock([] {
+    gColdPaused = true;
+    if (gHw.line.up && !gHw.line.tripped) {
+      gColdMaskedLine = armcpu_spi_set_enabled(gHw.line.id, false) == kIOReturnSuccess;
+    }
+  });
+}
+
+void flipColdEnd()
+{
+  gHw.withIntrLock([] {
+    gColdPaused = false;
+    if (gColdMaskedLine) {
+      gColdMaskedLine = false;
+      if (gHw.line.up && !gHw.line.tripped) (void)armcpu_spi_set_enabled(gHw.line.id, true);
+    }
+  });
 }
 
 void flipPanelEnd(bool paused)
@@ -651,6 +742,26 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   const bool after = gFlipper.watching();
   IOLockUnlock(lock);
   if (after && !before) gWatch.kick();
+  return true;
+}
+
+bool dpIrqFunction(const OSSymbol *name, void *request, IOReturn *result)
+{
+  if (!name || !name->isEqualTo(kDpIrqFunction)) return false;
+  auto *r = static_cast<const DpIrqRequest *>(request);
+  if (!r || r->size != sizeof(*r) || r->version != 1) {
+    *result = kIOReturnBadArgument;
+    return true;
+  }
+  if (!ensureIntrLock()) {
+    *result = kIOReturnNoMemory;
+    return true;
+  }
+  gHw.withIntrLock([&] {
+    const bool live = __atomic_load_n(&gServing, __ATOMIC_ACQUIRE) &&
+                      !__atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE) && gHw.attached && gHw.line.live();
+    *result = gDpIrq.update(*r, live) ? kIOReturnSuccess : kIOReturnNotReady;
+  });
   return true;
 }
 
@@ -910,7 +1021,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
            : cfg.level == 3 ? "B1b step 3: the DPU's SMMU bank in place and a test pattern"
                             : "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
   IOLockLock(lock);
-  const bool ok = gFlipper.ladder(s, m, identity);
+  const bool ok = gFlipper.ladder(s, m, identity, reserveDpDma);
   const bool ready = gFlipper.state == flip::State::ready;
   IOLockUnlock(lock);
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
@@ -925,6 +1036,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   }
   stage(8, ready ? "B1b: serving" : "B1b: done");
   if (!ready) return;
+  owner->setProperty("DpEnabledTcr2", gFlipper.enabledTcr2, 32);
+  owner->setProperty("DpTablesReserved", gDpArena.ready() ? kOSBooleanTrue : kOSBooleanFalse);
   __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
   // The watch: every sm8750-dpu-watch s while a surface is on the panel, else asleep until one is (an idle desktop on the boot
   // framebuffer wakes nothing here).

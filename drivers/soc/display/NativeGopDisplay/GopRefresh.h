@@ -22,13 +22,15 @@ constexpr uint64_t periodFixed(uint32_t hz) { return hz ? (uint64_t(1) << 32) / 
 // One period in nanoseconds (the family converts 1/60 s as 16666666 ns).
 constexpr uint64_t periodNs(uint32_t hz) { return hz ? 1000000000ull / hz : 0; }
 
+constexpr uint64_t periodNs16(uint32_t rate) { return rate ? (1000000000ull << 16) / rate : 0; }
+
 // A fixed rate: minimum = maximum = one period, no step (no adaptive sync, no ProMotion range: the panel's mode is fixed).
-// nsToAbs converts nanoseconds to mach absolute time. False for a rate outside 30..240 (the driver's accepted range).
-template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
+// nsToAbs converts nanoseconds to mach absolute time. False for a rate outside 30000/1001..240 (the driver's accepted range).
+template <class NsToAbs> bool fixedAttributes16(uint32_t rate, NsToAbs nsToAbs, uint64_t words[kWords])
 {
-    if (hz < 30 || hz > 240)
+    if (rate < ((30000u << 16) / 1001) || rate > (240u << 16))
         return false;
-    const uint64_t fixed = periodFixed(hz), abs = nsToAbs(periodNs(hz));
+    const uint64_t fixed = (1ull << 48) / rate, abs = nsToAbs(periodNs16(rate));
     words[kMinFixed] = fixed;
     words[kMinAbs] = abs;
     words[kMaxFixed] = fixed;
@@ -36,6 +38,11 @@ template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint
     words[kStepFixed] = 0;
     words[kStepAbs] = 0;
     return true;
+}
+
+template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
+{
+    return hz <= 240 && fixedAttributes16(hz << 16, nsToAbs, words);
 }
 
 // The VBL tick's next absolute deadline. due: the current one (0: none armed), now, period (all mach absolute time).
@@ -169,6 +176,13 @@ struct VblankPeriodTracker {
     constexpr uint64_t effective(uint64_t nominalAbs) const { return periodAbs ? periodAbs : nominalAbs; }
     constexpr bool calibrated() const { return periodAbs != 0; }
 };
+
+// Preserve the DPU default until calibration, including after wake. Then keep one
+// cadence gap (100 ms, DpuFlip.h Cadence::kGapUs and issue #297).
+constexpr uint32_t vsyncIdleFrames(uint64_t calibratedPeriodAbs, uint32_t hz)
+{
+    return calibratedPeriodAbs ? hz * 100u / 1000u : 0;
+}
 
 enum class PresentVerdict : uint8_t {
     Due = 0,

@@ -29,6 +29,8 @@ struct Facts {
         uint32_t realType = 0, cid = 0; // USB property 11; OPLUS USB property 21, plug detection
         bool maxKnown = false, ppsMaxKnown = false;
         uint32_t maxUA = 0;          // USB property 4, USB_CURR_MAX: the PMIC's maximum for the detected source
+        uint64_t sleptMs = 0;       // add to awake time for raw PD timestamps only
+        uint64_t voocHintAt = 0;    // original PD indication time, never a serial response
         uint32_t ppsMaxMa = 0;       // USB property 36, USB_GET_PPS_MAX_CURR: the source's PPS grant, mA
     } usb;
     struct {
@@ -57,6 +59,16 @@ struct Source {
     uint16_t ppsMinMv = 0, ppsMaxMv = 0;   // its voltage range
     uint16_t ppsMa = 0;              // the source's limit: min(APDO current, USB property 36 when known, 5 A)
 };
+
+// Linux sm8750 e8702034 sc8547a.c:95-103,2650-2656. Only a dedicated
+// PD sink may use the fast type as a retry hint. BrickID can outlive unplug.
+// The vendor PD notification is another hint, never a serial response.
+// PumpSession compares the original arrival time with its identification window.
+inline uint64_t voocRetryHint(const Source &s, int32_t fastType, uint64_t fastAt, uint64_t pdSvoocAt) {
+    if (!s.online || !s.pd || !s.listed || !s.dedicated || s.computerPort) return 0;
+    if (fastType >= 0 && (fastType & 0x7f) >= 2 && fastAt > pdSvoocAt) return fastAt;
+    return pdSvoocAt;
+}
 
 // A PPS APDO must cover the pumps' whole request range: from twice the
 // lowest cell voltage plus 100 mV (2 * 3300 + 100) up to 9.9 V, the top of
@@ -104,8 +116,14 @@ inline Source classify(const Facts &f, uint32_t fixedMv) {
     uint32_t apdoMa = 0;
     for (unsigned i = 0; i < f.port.pdos; ++i) {
         const uint32_t pdo = f.port.pdo[i], ma = (pdo & 0x7fu) * 50u;
-        if (pdo >> 28 != 0xcu || ((pdo >> 8) & 0xffu) * 100u > ppsLowMv || ((pdo >> 17) & 0xffu) * 100u < ppsHighMv ||
-            ma <= apdoMa) continue;
+        const uint32_t mv = ((pdo >> 17) & 0xffu) * 100u;
+        if (pdo >> 28 != 0xcu || ((pdo >> 8) & 0xffu) * 100u > ppsLowMv || mv < ppsHighMv ||
+            !ma || ma < apdoMa) continue;
+        // At equal current prefer usable headroom, then the narrower covering range.
+        if (ma == apdoMa) {
+            const uint32_t old = ((s.apdo >> 17) & 0xffu) * 100u;
+            if (old < kPpsCeilingMv ? mv <= old : mv < kPpsCeilingMv || mv >= old) continue;
+        }
         s.apdo = pdo; apdoMa = ma;
     }
     if (s.apdo) {

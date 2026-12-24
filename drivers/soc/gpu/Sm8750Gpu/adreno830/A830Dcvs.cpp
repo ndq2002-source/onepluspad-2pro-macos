@@ -10,6 +10,7 @@ extern "C" ErhaiTraceRing erhai_trace_gpu;
 extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
 
 namespace {
+bool gInputPressure;
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
@@ -54,7 +55,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     governor_=A830Governor{};
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
     submits_=seenSubmits_=inputEvents_=inputSeen_=0;
-    lastSubmitNs_=touchUntil_=0;
+    lastSubmitNs_=touchUntil_=touchQuietUntil_=0;
     boostKhz_=boostCapKhz_=0;boostUntilNs_=boostCapUntilNs_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
@@ -336,7 +337,9 @@ void A830Dcvs::sampleInput(uint64_t now)
     inputSeen_=inputs;
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
-    touchUntil_=now+ms(config_.touchHoldMs);
+    if(now>=touchQuietUntil_ || !__atomic_load_n(&gInputPressure,__ATOMIC_RELAXED))
+        touchUntil_=now+ms(config_.touchHoldMs);
+    touchQuietUntil_=now+ms(config_.touchHoldMs);
     power_->noteTouch();
 }
 
@@ -613,4 +616,9 @@ extern "C" int32_t adreno830_thermal_state(uint32_t *flags)
 extern "C" uint32_t adreno830_cpu_hint(void)
 {
     return uint32_t(__atomic_load_n(&adreno830_status.submits,__ATOMIC_RELAXED));
+}
+
+extern "C" void adreno830_dcvs_input_pressure(bool warm)
+{
+    __atomic_store_n(&gInputPressure,warm,__ATOMIC_RELAXED);
 }

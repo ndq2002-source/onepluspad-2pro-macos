@@ -165,6 +165,11 @@ static void testSurfacePixels()
   // The panel's, as WindowServer makes them: what Mesa's fdl6_layout_image and Linux's dpu_formats.c give for 3392 x 2400 in 4 bytes a pixel.
   constexpr SurfacePixels frame = surfacePixels({0, 3392, 2400, 13568, 4, 1, 2, 1, 33128448});
   static_assert(frame.offset == 0x26000 && frame.flagsBytes == 0x26000 && frame.flagsBytesPerRow == 256 && frame.bytesPerRow == 13568);
+  // Give each external frame space for UBWC. The DP CPU copy must still see plain rows.
+  for (unsigned w : {1920u, 2560u, 3840u, 5120u}) {
+    const auto dp = surfacePixels({0, w, w * 9 / 16, w * 4, 4, 1, SurfaceCompressionAgx, 1, 80000000});
+    CHECK(!dp.flagsBytesPerRow && !dp.offset && dp.bytesPerRow == w * 4);
+  }
   constexpr SurfacePixels wide = surfacePixels({0, 40, 40, 512, 8, 1, 2, 1, 80000000});
   static_assert(wide.offset == 0 && wide.bytesPerRow == 512 && !wide.flagsBytesPerRow);
   static_assert(surfacePixels({0, 330, 201, 0, 4, 1, 1, 2, 80000000}).bytesPerRow == 1344);   // IOSurface knows no row length
@@ -759,6 +764,20 @@ static void testRefresh()
   job = pipe.swapJob(w, false, &ch);
   CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 && pipe.refreshLeft == kRefreshTicks - 1);
   w = {};
+  {
+    Pipeline dock = pipe;
+    dock.pending = true;
+    const auto old = dock.disconnect();
+    CHECK(old.surface[0] == &a && old.surface[1] == &k);
+    CHECK(dock.pending && dock.serial == pipe.serial && !dock.refreshLeft && dock.afterOff);
+    dock.swapDone(false);
+    CHECK(!dock.refreshJob(&r) && !dock.retryJob(true, &r));
+    SwapLayers cursor;
+    cursor.mask = 2;
+    cursor.surface[1] = &k;
+    CHECK(!dock.swapJob(cursor, false, &ch).base);
+    CHECK(!dock.retryJob(true, &r));
+  }
   w.mask = 4;   // layer 2 only: no job
   job = pipe.swapJob(w, false, &ch);
   CHECK(job.kind == Job::kNone && job.serial == 0 && ch.other);
@@ -2037,6 +2056,13 @@ static void testRefreshContract()
     auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
     uint64_t w[kWords];
     for (auto &x : w) x = 0xdeadbeef;
+    constexpr uint32_t ntsc = (60000u << 16) / 1001;
+    CHECK(fixedAttributes16(ntsc / 2, toAbs, w));
+    CHECK(!fixedAttributes16(ntsc / 2 - 1, toAbs, w));
+    CHECK(fixedAttributes16(ntsc, toAbs, w));
+    CHECK(w[kMinFixed] == (1ull << 48) / ntsc && w[kMinFixed] == w[kMaxFixed]);
+    CHECK(w[kMinAbs] == toAbs(periodNs16(ntsc)) && w[kMinAbs] > toAbs(periodNs(60)));
+    CHECK(!fixedAttributes16(0, toAbs, w) && !fixedAttributes(65596, toAbs, w));
     CHECK(fixedAttributes(120, toAbs, w));
     CHECK(w[kMinFixed] == 0x02222222ull && w[kMaxFixed] == w[kMinFixed] && w[kMinAbs] == 199999 && w[kMaxAbs] == w[kMinAbs] &&
           w[kStepFixed] == 0 && w[kStepAbs] == 0);
@@ -2235,6 +2261,7 @@ static void testPeriodTracker()
 
     // 64-frame telescoping window cancels +/- intermediate IRQ jitter.
     VblankPeriodTracker tracker;
+    CHECK(vsyncIdleFrames(tracker.periodAbs, 120) == 0);
     uint64_t t = 1000000;
     CHECK(!tracker.record(t, nominal));
     bool updated = false;
@@ -2245,11 +2272,13 @@ static void testPeriodTracker()
             updated = true;
     }
     CHECK(updated && tracker.calibrated() && tracker.periodAbs == actual);
+    CHECK(vsyncIdleFrames(tracker.periodAbs, 120) == 12);
 
     // Out-of-band gap (e.g. idle off) resets run without erasing calibrated periodAbs.
     const uint64_t afterIdle = t + VblankPeriodTracker::kCalibrationWindow * actual + 5 * nominal;
     CHECK(!tracker.record(afterIdle, nominal));
     CHECK(tracker.periodAbs == actual && tracker.steps == 0);
+    CHECK(vsyncIdleFrames(tracker.periodAbs, 120) == 12);
 
     // Second 64-frame span applies 3:1 EMA smoothing.
     constexpr uint64_t shifted = 200208;
@@ -2262,6 +2291,7 @@ static void testPeriodTracker()
 
     tracker.reset();
     CHECK(!tracker.calibrated() && tracker.effective(nominal) == nominal);
+    CHECK(vsyncIdleFrames(tracker.periodAbs, 120) == 0);
 }
 
 static void testTimedPresent()

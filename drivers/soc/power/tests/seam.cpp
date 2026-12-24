@@ -111,7 +111,7 @@ struct World {
     // PD list: 5 V, 9 V when fixed9, an APDO when apdoMa (3.3-11 V by default). USB property 36 is ppsGrantMa (0:
     // unknown). The firmware's PPS contract is USB properties 49, 34 and 35: the source holds the requested voltage
     // up to the requested current, ppsCeilMv caps what it really gives (0: none), the cable drops lineMohm.
-    bool fixed9 = true;
+    bool fixed9 = true, fixedStuck = false;
     unsigned apdoMa = 0, ppsGrantMa = 0;
     int apdoMinMv = 3300, apdoMaxMv = 11000, lineMohm = 120, ppsCeilMv = 0;
     bool ppsEn = false, refusePps = false; int ppsReqMv = 0; unsigned ppsReqMa = 0;
@@ -267,7 +267,7 @@ struct World {
             if (w.lever == ep::Pdo) {
                 if (pumpOn()) { pdoWhilePump++; ev("PDO %u requested while a pump switches", w.value); }
                 ev("fw PDO=%u", w.value);
-                if (pd && w.value == 9000 && online()) vbusMv = 9000;
+                if (pd && !fixedStuck && w.value == 9000 && online()) vbusMv = 9000;
                 if (w.value == 5000 && online()) vbusMv = 5000;
             }
             // PPS requests: inside the APDO, with PPS on.
@@ -764,8 +764,7 @@ int main(int argc, char **argv) {
                "full %d, reopened %d, opens %u, tails %u, cell phase %d, pump end %d", full, reopened, w.opens,
                w.tailsTaken, w.m.cell.phase, w.st.end);
     }
-    // A third-party PD charger with a PPS APDO: no SUPERVOOC answer, then PPS through the pumps. Without what
-    // SUPERVOOC needs besides the primary pump (the secondary, the interrupt, the D+/D- switch), PPS at once.
+    // A third-party PPS source without a vendor hint goes directly to PPS even with both pumps ready.
     for (int variant = 0; variant < 3; variant++) {
         const char *name = variant == 2 ? "ppsonly" : variant ? "pps5a" : "pps3a";
         const unsigned ma = variant == 1 ? 5000 : 3000;
@@ -783,9 +782,8 @@ int main(int argc, char **argv) {
         }, 30000);
         if (verbose) w.dump();
         report(name, delivering && w.ppsBusMa + 200 >= ma && !w.overlapMs && !w.ppsRefusals && !w.outsideApdo &&
-               w.opens == (variant == 2 ? 1u : 2u),
-               variant == 2 ? "no SUPERVOOC session, PPS delivering at once, the pumps draw 3 A, no overlap, none refused"
-                            : "SUPERVOOC declined, PPS delivering, the pumps draw the APDO's current, no overlap, none refused",
+               w.opens == 1,
+               "PPS only, the pumps draw the APDO's current, no overlap, none refused",
                "delivering %d at %llu ms, IBUS %u mA (peak %u), request %d mV/%u mA (highest %u mV), overlap %llu ms, "
                "refused %u, outside the APDO %u, opens %u", delivering, (unsigned long long)at, w.ppsBusMa, peak,
                w.ppsReqMv, w.ppsReqMa, maxMv, (unsigned long long)w.overlapMs, w.ppsRefusals, w.outsideApdo, w.opens);
@@ -823,6 +821,22 @@ int main(int argc, char **argv) {
                    (unsigned long long)w.overlapMs, w.pdoWhilePump);
         }
     }
+    for (bool recover : {true, false}) {
+        const char *name = recover ? "ppsexhback" : "ppsexhbound";
+        if (!want(name)) continue;
+        World w;
+        w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 3000; w.ppsCeilMv = 7900;
+        const bool fixed = w.until([&] { return w.st.exhausted && w.vbusMv == 9000; }, 90000);
+        w.run(119000);
+        const bool quiet = w.ppsOpens == 1 && w.vbusMv == 9000;
+        if (recover) w.ppsCeilMv = 0;
+        w.run(recover ? 30000 : 900000);
+        const bool result = recover ? w.ppsBusMa >= 2800 && !w.st.exhausted
+                                    : w.st.exhausted && w.vbusMv == 9000 && w.buckActive();
+        report(name, fixed && quiet && result && w.ppsOpens == 2 && !w.overlapMs && !w.pdoWhilePump && !w.outsideApdo,
+               "one retry after stable fixed power, PPS recovers or fixed power stays",
+               "opens %u, VBUS %d mV, IBUS %u mA, quiet %d", w.ppsOpens, w.vbusMv, w.ppsBusMa, quiet);
+    }
     // The first PPS session finds VBUS stuck at 5 V: the fixed 9 V contract takes over, and PPS is tried again in
     // the first retry slot, 30 s after 9 V is stable.
     if (want("ppsslot")) {
@@ -843,6 +857,38 @@ int main(int argc, char **argv) {
                "PPS sessions before 9 V %u, again %d after %llu ms at 9 V, pumping %d (IBUS %u mA), overlap %llu ms, "
                "PDO while switching %u", ppsOpens, back, (unsigned long long)slot, pumping, w.ppsBusMa,
                (unsigned long long)w.overlapMs, w.pdoWhilePump);
+    }
+    // Both raised contracts are advertised but the wire stays at 5 V.
+    for (bool recover : {false, true}) {
+        const char *name = recover ? "ppsresume5" : "ppsstuck5";
+        if (!want(name)) continue;
+        World w;
+        w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 3000;
+        w.ppsCeilMv = 5000; w.fixedStuck = true;
+        uint64_t idleMs = 0, standbyMs = 0;
+        w.until([&] {
+            if (w.online() && !w.buckActive() && w.ppsBusMa < 300) idleMs++;
+            if (w.online() && w.icl == 500000) standbyMs++;
+            if (recover && w.now >= 25000) w.ppsCeilMv = 0;
+            return recover && w.ppsBusMa >= 2800;
+        }, recover ? 60000 : 900000);
+        if (verbose) w.dump();
+        const bool ok = recover ? w.ppsOpens == 2 && w.ppsBusMa >= 2800
+                                : w.ppsOpens == 4 && idleMs < 60000 && standbyMs + idleMs < 90000 && w.buckActive();
+        report(name, ok && !w.overlapMs && !w.pdoWhilePump && !w.outsideApdo,
+               "bounded PPS retries at 5 V, ordinary input between attempts, recover when PPS returns",
+               "opens %u, without input %llu ms, standby %llu ms, pump %u mA, overlap %llu ms",
+               w.ppsOpens, (unsigned long long)idleMs, (unsigned long long)standbyMs, w.ppsBusMa,
+               (unsigned long long)w.overlapMs);
+        if (!recover) {
+            w.plugged = false; w.vbusMv = 0;
+            w.run(5000);
+            w.plugged = true; w.vbusMv = 5000; w.ppsCeilMv = 0;
+            const bool back = w.until([&] { return w.ppsBusMa >= 2800; }, 30000);
+            report("ppsreplug5", back && !w.overlapMs && !w.pdoWhilePump,
+                   "new attachment can use PPS after three failed retries",
+                   "pump %u mA, overlap %llu ms", w.ppsBusMa, (unsigned long long)w.overlapMs);
+        }
     }
     // Pumps that engage on a PPS source but never carry (under 300 mA): every session ends pump-low-ibus. Such a
     // session never delivered, so PPS comes back from 9 V in the three slots of a route that did not deliver

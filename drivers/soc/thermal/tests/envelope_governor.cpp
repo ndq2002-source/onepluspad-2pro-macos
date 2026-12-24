@@ -663,6 +663,13 @@ int main()
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
+    governor::Tracker heat;
+    CHECK(heat.boostInput(100, 25));
+    CHECK(heat.updateHeat(950, true));
+    CHECK(!heat.boostInput(110, 25));
+    CHECK(heat.updateHeat(820, false));
+    CHECK(!heat.updateHeat(850, true));
+    CHECK(heat.boostInput(120, 25));
     registered_callbacks::testInputBoost();
     registered_callbacks::testDropWithoutIdleAndBackgroundFloorExclusion();
     testDelayedSecondDomainWrite();

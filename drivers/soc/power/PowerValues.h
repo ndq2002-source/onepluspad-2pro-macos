@@ -159,4 +159,63 @@ struct PackCycles {
         return known;
     }
 };
+
+// macOS powerd periodic battery poll interval: apple-oss-distributions/PowerManagement
+// pmconfigd/BatteryTimeRemaining.m startBatteryPoll() kPollIntervalNS = 60ULL * NSEC_PER_SEC.
+constexpr uint64_t kStatusNotifyPeriodMs = 60000;
+
+struct StatusSnapshot {
+    bool installed = false;
+    bool external = false;
+    bool rawExternal = false;
+    bool externalChargeCapable = false;
+    bool charging = false;
+    bool full = false;
+    bool warn = false;
+    bool critical = false;
+    bool contractKnown = false;
+    bool cycleKnown = false;
+    bool remainingKnown = false;
+    bool raised = false;
+    bool pumpDelivering = false;
+    int64_t percent = -1;
+    uint64_t notChargingReason = 0;
+    AdapterKind adapterKind = AdapterKind::None;
+    unsigned hvcCount = 0;
+    uint32_t hvcIndex = 0;
+    uint32_t cycleCount = 0;
+    uint32_t contractMv = 0;
+    uint32_t contractMa = 0;
+    uint32_t pumpW = 0;
+    uint32_t raisedMv = 0;
+    uint32_t raisedMa = 0;
+    uint32_t usbLimitMa = 0;
+    bool operator==(const StatusSnapshot &o) const {
+        return installed == o.installed && external == o.external && rawExternal == o.rawExternal &&
+               externalChargeCapable == o.externalChargeCapable && charging == o.charging &&
+               full == o.full && warn == o.warn && critical == o.critical &&
+               contractKnown == o.contractKnown && cycleKnown == o.cycleKnown &&
+               remainingKnown == o.remainingKnown && raised == o.raised && pumpDelivering == o.pumpDelivering &&
+               percent == o.percent && notChargingReason == o.notChargingReason &&
+               adapterKind == o.adapterKind && hvcCount == o.hvcCount && hvcIndex == o.hvcIndex &&
+               cycleCount == o.cycleCount && contractMv == o.contractMv && contractMa == o.contractMa &&
+               pumpW == o.pumpW && raisedMv == o.raisedMv && raisedMa == o.raisedMa && usbLimitMa == o.usbLimitMa;
+    }
+    bool operator!=(const StatusSnapshot &o) const { return !(*this == o); }
+};
+
+struct StatusGate {
+    bool hasLast = false;
+    uint64_t lastNotifyMs = 0;
+    StatusSnapshot last{};
+    void reset() { hasLast = false; lastNotifyMs = 0; last = {}; }
+    bool notifyDue(uint64_t now, const StatusSnapshot &cur, bool force = false) const {
+        return !hasLast || force || now - lastNotifyMs >= kStatusNotifyPeriodMs || cur != last;
+    }
+    void recordNotify(uint64_t now, const StatusSnapshot &cur) {
+        hasLast = true;
+        lastNotifyMs = now;
+        last = cur;
+    }
+};
 }

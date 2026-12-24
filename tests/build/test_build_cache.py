@@ -437,11 +437,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('graphics', 'torch', 'dp', 'camera', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.backlight] edit')
 
-        # 3. Changing [display.panel] active affects touch, not graphics/torch/dp/camera.
+        # 3. Changing [display.panel] active feeds touch and the DP scanout board header.
         board_path.write_text(original.replace('active = [3392, 2400]', 'active = [3200, 2000]'))
         s = snap()
         self.assertNotEqual(s['touch'], base['touch'])
-        for k in ('graphics', 'torch', 'dp', 'camera'):
+        self.assertNotEqual(s['dp'], base['dp'])
+        for k in ('graphics', 'torch', 'camera'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.panel] active edit')
 
         # 4. Changing [camera] affects camera only, not graphics/torch/dp/touch.
@@ -482,7 +483,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(s['backlight'], base['backlight'])
         self.assertNotEqual(digests['Project'], base_digests['Project'])
         self.assertEqual(digests['Data'], base_digests['Data'])
-        for k in ('graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
+        self.assertNotEqual(s['dp'], base['dp'])
+        for k in ('graphics', 'torch', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
     def test_each_part_of_the_metal_driver_rebuilds_only_what_holds_it(self):

@@ -206,7 +206,8 @@ inline bool parseConfig(uint32_t fourcc, const uint8_t *p, uint32_t n, uint32_t 
 
 struct Picture { bool idr = false, reference = false, showFrame = true, hasPoc = false; uint32_t nalType = 0, temporalId = 0, pocLsb = 0, pocBits = 0; };
 
-inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
+inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr,
+                       const char **decision = nullptr) {
   Picture out;
   switch (c.kind) {
   case CodecId::Hevc: {
@@ -218,7 +219,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   }
   case CodecId::Avc: {
     avc::Picture v;
-    if (!avc::accessUnit(p, n, c.avc, &v)) return false;
+    if (!avc::accessUnit(p, n, c.avc, &v, decision)) return false;
     out.idr = v.idr; out.reference = v.reference; out.nalType = v.idr ? 5 : 1;
     break;
   }

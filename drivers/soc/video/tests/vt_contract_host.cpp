@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Leo Zhang.
 #include "Sm8750VideoVTContract.h"
 #include "HEVCFixture.h"
+#include "../VideoStreamState.h"
 #include "../VideoZeroCopy.h"
 #include <cstdio>
 #include <cstdlib>
@@ -144,6 +145,182 @@ static void streamTests() {
   auto empty=std::vector<uint8_t>{};appendNal(empty,s);appendNal(empty,p);CHECK(!avc::accessUnit(empty.data(),uint32_t(empty.size()),c));
   auto protectedHeader=samples[1];protectedHeader[4]|=0x80;CHECK(!avc::accessUnit(protectedHeader.data(),uint32_t(protectedHeader.size()),c));
   auto badLength=samples[1];vtwire::put32(badLength.data(),uint32_t(badLength.size()));CHECK(!avc::accessUnit(badLength.data(),uint32_t(badLength.size()),c));
+  auto rejected = [&](const std::vector<uint8_t> &bytes, const char *reason) {
+    auto request = frameRequest(bytes, 0);
+    vtcontract::InputReport report;
+    CHECK(!vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &wrapped));
+    CHECK(!strcmp(report.decision, reason));
+  };
+  auto split = [](std::vector<uint8_t> left, std::vector<uint8_t> right) {
+    left.insert(left.end(), {0,0,0,1});
+    left.insert(left.end(), right.begin(), right.end());
+    std::vector<uint8_t> sample;
+    appendNal(sample, left);
+    return sample;
+  };
+  auto pair = split({0x61,0x80}, {0x41,0x80});
+  rejected(pair, "avc-sc4-type1-pair");
+  rejected(split({0x65}, {0x65}), "avc-sc4-type5-pair");
+  rejected(split({0x61}, {0x81}), "avc-sc4-forbidden");
+  rejected(split({0x62}, {0x61}), "avc-sc4-other");
+  rejected(split({0x61}, {0x06}), "avc-sc4-other");
+  rejected(split({0x61}, {}), "avc-sc4-empty-right");
+  rejected(split({}, {0x61}), "avc-sc4-empty-left");
+  auto preceding = samples[1];
+  preceding.insert(preceding.end(), pair.begin(), pair.end());
+  rejected(preceding, "avc-sc4-outer-bytes");
+  pair.push_back(0);
+  rejected(pair, "avc-sc4-outer-bytes");
+  auto emptyPair = split({}, {});
+  emptyPair.push_back(0);
+  rejected(emptyPair, "avc-sc4-empty-left");
+  auto tail = samples[1];
+  tail.push_back(0);
+  rejected(tail, "avc-short-prefix");
+  tail.insert(tail.end(), 3, 0);
+  rejected(tail, "avc-empty-nal");
+  rejected(badLength, "avc-length-overrun");
+  rejected(protectedHeader, "avc-forbidden-bit");
+  rejected(badStart, "avc-start-code");
+  {
+    using Bytes = std::vector<uint8_t>;
+    const Bytes sei{6,3,1,0xff,0x80};
+    const auto first = picture(c,2,0,0,0,true), next = picture(c,2,0,0,120,true);
+    auto joined = [&](std::vector<Bytes> units, bool shortCode) {
+      Bytes body, out;
+      for (const auto &unit : units) {
+        if (!body.empty()) {
+          if (!shortCode) body.push_back(0);
+          body.insert(body.end(), {0,0,1});
+        }
+        body.insert(body.end(),unit.begin(),unit.end());
+      }
+      appendNal(out,body);
+      return out;
+    };
+    for (bool shortCode : {false,true}) {
+      for (auto units : {std::vector<Bytes>{sei,first,next},std::vector<Bytes>{s,p,first},
+                         std::vector<Bytes>{picture(c,0,1,6),picture(c,0,1,6,120)}}) {
+        Bytes expected;
+        for (const auto &unit : units) appendNal(expected,unit);
+        auto req=frameRequest(joined(units,shortCode));
+        vtcontract::InputReport result;
+        vtcontract::SampleStorage scratch([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+        CHECK(vtcontract::inputRequest(req.data(),req.size(),result,&wrapped,false,&scratch));
+        if (result.bytes!=expected.size() || !result.data || memcmp(result.data,expected.data(),expected.size())) {
+          CHECK(false); continue;
+        }
+        for (bool prepend : {false,true}) {
+          Bytes ref(expected.size()+c.setBytes), got(ref.size());
+          auto size = avc::normalize(expected.data(),expected.size(),ref.data(),ref.size(),c,prepend);
+          CHECK(size && avc::normalize(result.data,result.bytes,got.data(),got.size(),c,prepend)==size && ref==got);
+          CHECK(!avc::normalize(result.data,result.bytes,got.data(),size-1,c,prepend));
+        }
+      }
+      for (const auto &bad : {first,picture(c,2,1,0,120,true),picture(c,2,0,2,120,true),
+                              picture(c,2,0,0,120,true,true,1),picture(c,0,0,0,120),
+                              picture(c,2,0,0,c.s.macroblocks(),true),Bytes{0x65,0,0,3,4},Bytes{0x65},Bytes{}}) {
+        auto req=frameRequest(joined({first,bad},shortCode));
+        vtcontract::InputReport result;
+        vtcontract::SampleStorage scratch([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+        CHECK(!vtcontract::inputRequest(req.data(),req.size(),result,&wrapped,false,&scratch));
+      }
+      auto sample=joined({sei,first},shortCode);
+      auto protectedFormat=sampleFormatBody(conf,true);
+      for (auto req : {frameRequest(sample,0,2),frameRequest(sample,0,1,1),
+                        frameRequest(sample,0,1,0,72,&protectedFormat),frameRequest(joined({Bytes{6,3,4,0xff,0x80},first},shortCode)),frameRequest(joined({changed,first},shortCode))}) {
+        vtcontract::InputReport result;
+        vtcontract::SampleStorage scratch([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+        CHECK(!vtcontract::inputRequest(req.data(),req.size(),result,&wrapped,false,&scratch));
+      }
+      // Multi-AU Annex B grouped AVC (ITU-T H.264 7.4.1.2.3/7.4.1.2.4/Annex B.1.2):
+      // reproduces the captured RDP P-slice + AUD + next P-slice pattern, Filler, EoSeq/EoStream,
+      // Annex B trailing zero_byte padding, and boundary rejections.
+      {
+        const Bytes aud{9, 0x30}, filler{12, 0xff, 0xff, 0x80}, eoseq{10}, eostream{11};
+        auto p75 = picture(c, 0, 5, 10), p76 = picture(c, 0, 6, 12);
+        // Include non-strict EBSP payload bytes after valid slice header (matches observed VCL slice).
+        p75.insert(p75.end(), {0x00, 0x00, 0x03, 0x04, 0x64});
+        auto req = frameRequest(joined({p75, aud, p76}, shortCode));
+        vtcontract::InputReport res;
+        vtcontract::SampleStorage scratch([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+        CHECK(vtcontract::inputRequest(req.data(), req.size(), res, &wrapped, false, &scratch));
+        CHECK(res.auCount == 2 && !res.picture.idr && res.picture.reference);
+        for (uint32_t k = 0; k < res.auCount; ++k) {
+          Bytes norm(res.auSpans[k].bytes + c.setBytes);
+          const uint32_t nlen = avc::normalize(res.data + res.auSpans[k].offset, res.auSpans[k].bytes,
+                                               norm.data(), uint32_t(norm.size()), c, k == 0);
+          CHECK(nlen > 0 && avc::normalized(norm.data(), nlen, c));
+        }
+
+        // 2-AU without AUD (IDR -> P), 3-AU chain, SPS/PPS before AU 2, Filler after/between slices,
+        // EoSeq -> new CVS IDR reusing idr_pic_id=0 (with or without AUD), EoStream.
+        for (auto seq : {std::vector<Bytes>{first, p75},
+                         std::vector<Bytes>{first, p75, p76},
+                         std::vector<Bytes>{first, s, p, sei, p75},
+                         std::vector<Bytes>{first, filler},
+                         std::vector<Bytes>{first, filler, next},
+                         std::vector<Bytes>{first, eoseq, first},
+                         std::vector<Bytes>{first, eoseq, aud, first},
+                         std::vector<Bytes>{first, eostream}}) {
+          auto r2 = frameRequest(joined(seq, shortCode));
+          vtcontract::InputReport out2;
+          vtcontract::SampleStorage sc2([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+          CHECK(vtcontract::inputRequest(r2.data(), r2.size(), out2, &wrapped, false, &sc2));
+          CHECK(out2.auCount >= 1 && out2.auCount <= avc::kMaxGroupedAus);
+        }
+
+        // Annex B.1.2 trailing zero_byte padding before start code after SEI.
+        {
+          Bytes body = sei;
+          body.push_back(0);
+          body.insert(body.end(), {0, 0, 0, 1});
+          body.insert(body.end(), first.begin(), first.end());
+          Bytes framed;
+          appendNal(framed, body);
+          auto rz = frameRequest(framed);
+          vtcontract::InputReport outz;
+          vtcontract::SampleStorage scz([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+          CHECK(vtcontract::inputRequest(rz.data(), rz.size(), outz, &wrapped, false, &scz));
+          CHECK(outz.auCount == 1);
+        }
+
+        // Rejections: >kMaxGroupedAus (9 AUs), tile multi-AU, trailing AUD/SEI without VCL,
+        // AUD after SEI in same AU, non-IDR after EoSeq (H.264 7.4.1.2.1), Filler after EoSeq,
+        // any NALU after EoStream, bad Filler byte.
+        std::vector<Bytes> tooMany;
+        for (uint32_t k = 0; k <= avc::kMaxGroupedAus; ++k) tooMany.push_back(picture(c, 0, k + 1, (k + 1) * 2));
+        for (auto badSeq : {tooMany,
+                            std::vector<Bytes>{p75, aud},
+                            std::vector<Bytes>{p75, sei},
+                            std::vector<Bytes>{sei, aud, p75},
+                            std::vector<Bytes>{filler, first},
+                            std::vector<Bytes>{aud, filler, first},
+                            std::vector<Bytes>{first, eoseq, aud, filler, first},
+                            std::vector<Bytes>{first, eoseq, p75},
+                            std::vector<Bytes>{first, eoseq, aud, p75},
+                            std::vector<Bytes>{first, eoseq, filler},
+                            std::vector<Bytes>{first, eostream, p75},
+                            std::vector<Bytes>{first, Bytes{12, 0xfe, 0x80}}}) {
+          auto rb = frameRequest(joined(badSeq, shortCode));
+          vtcontract::InputReport outb;
+          vtcontract::SampleStorage scb([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+          CHECK(!vtcontract::inputRequest(rb.data(), rb.size(), outb, &wrapped, false, &scb));
+        }
+        // Tile sessions reject multi-AU samples.
+        {
+          auto rtile = frameRequest(joined({p75, aud, p76}, shortCode));
+          vtcontract::InputReport outt;
+          vtcontract::SampleStorage sct([](uint32_t n){return malloc(n);},[](void *p,uint32_t){free(p);});
+          CHECK(!vtcontract::inputRequest(rtile.data(), rtile.size(), outt, &wrapped, true, &sct));
+        }
+      }
+    }
+  }
+  rejected({0,0,0,1,0}, "avc-type-zero");
+  rejected({0,0,0,1,0x65}, "avc-short-slice");
+  rejected(empty, "avc-no-slice");
+  rejected({0}, "avc-sample-size");
   // Every bit of the admitted parameter record is bounded even on malformed
   // input; sanitizer runs exercise this same parser used by the kernel.
   for(unsigned i=0;i<conf.size()*8;++i){auto mutated=conf;mutated[i/8]^=uint8_t(1u<<(i%8));avc::Config parsed;(void)avc::config(mutated.data(),uint32_t(mutated.size()),parsed);}
@@ -1334,6 +1511,55 @@ int main() {
       const auto cUnr = avcc(bUnr.nal(0x67), pBase.nal(0x68));
       codec::Config cfgUnr;
       CHECK(codec::parseAvc(cUnr.data(), uint32_t(cUnr.size()), cfgUnr) && cfgUnr.dpbFrames() == 9u);
+    }
+    // Multi-AU single-Record host sequencing: 6 consecutive 2-AU async requests across PublishedWindow=4
+    // must never exhaust Credits=8, never submit before admission, and keep FIFO RAW preparation aligned.
+    {
+      stream::Ledger l;
+      stream::MultiAu m;
+      bool drops[stream::Credits] = {};
+      for (uint64_t tok = 1; tok <= 6; ++tok) {
+        auto *rec = l.accept(tok, 1u, false);
+        CHECK(rec != nullptr);
+        const unsigned idx = unsigned(rec - l.frames);
+        m.begin(idx, 2);
+        if (l.replyReady()) CHECK(l.publish(tok));
+      }
+      CHECK(l.pending == 6 && l.published() == stream::PublishedWindow);
+      CHECK(l.nextQueued() && l.nextQueued()->token == 1);
+      auto p0 = m.pickRaw(l, false, drops);
+      CHECK(p0.index == 0 && p0.token == 1 && p0.action == stream::RawAction::RequeueArena);
+      CHECK(!m.readyForSubAu(0, 0, true, 1u));
+      m.markRawPrepared(0, false);
+      CHECK(m.readyForSubAu(0, 0, true, 1u) && !m.readyForFinal(0, true, 1u));
+      auto p1 = m.pickRaw(l, false, drops);
+      CHECK(p1.index == 0 && p1.token == 1 && p1.action == stream::RawAction::RequestDbuf);
+      m.markRawPrepared(0, true);
+      CHECK(m.readyForFinal(0, true, 1u) && m.isDbufUsed(0));
+      // Stage-A fallback borrowing slot 1's Dbuf token must NOT increment rawPrepared[1] or trigger duplicate Dbuf.
+      m.markDbufUsed(1);
+      CHECK(!m.readyForSubAu(1, 0, true, 1u));
+      auto p2 = m.pickRaw(l, false, drops);
+      CHECK(p2.index == 1 && p2.token == 2 && p2.action == stream::RawAction::RequeueArena);
+      m.markRawPrepared(1, false);
+      auto p3 = m.pickRaw(l, false, drops);
+      CHECK(p3.index == 1 && p3.token == 2 && p3.action == stream::RawAction::RequeueArena);
+      m.markRawPrepared(1, false);
+      CHECK(m.readyForFinal(1, true, 1u));
+      uint64_t itok = 0;
+      CHECK(m.allocateInternal(l, itok) && itok != 0 && m.hasInternal(itok) && m.internalCount == 1);
+      CHECK(m.retireInternal(itok) && !m.hasInternal(itok) && m.internalCount == 0);
+      // Sync frame behind held Phase::Admitting async frame must not overtake in pickRaw().
+      auto *syncRec = l.accept(7, 0u, false);
+      CHECK(syncRec != nullptr);
+      m.begin(unsigned(syncRec - l.frames), 1);
+      for (uint64_t tok = 1; tok <= 4; ++tok) CHECK(l.retire(tok));
+      CHECK(l.nextQueued() == nullptr);
+      CHECK(m.pickRaw(l, false, drops).index == -1);
+      CHECK(l.nextAdmission() && l.nextAdmission()->token == 5);
+      CHECK(l.publish(5));
+      CHECK(l.nextQueued() && l.nextQueued()->token == 5);
+      CHECK(m.pickRaw(l, false, drops).token == 5);
     }
   }
   if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;

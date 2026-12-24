@@ -172,7 +172,12 @@ public:
 
 class IOPMrootDomain : public OSObject {
 public:
-    void receivePowerNotification(unsigned) {}
+    unsigned notifications = 0;
+    unsigned lastNotification = 0;
+    void receivePowerNotification(unsigned msg) {
+        ++notifications;
+        lastNotification = msg;
+    }
 };
 
 inline IOPMrootDomain *getPMRootDomain() {

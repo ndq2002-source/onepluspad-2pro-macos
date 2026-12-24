@@ -93,10 +93,12 @@ enum : uint8_t { GetBattVol = 1, IsVbusOk = 2, AskCurrent = 3, AskFastchg = 4, T
 struct Sim {
     Pump pump[2];
     std::vector<Access> log;
-    bool routed = false;
+    bool adcReadError = false;
+    bool routed = false, rejectRoute = false, rejectRx = false;
     int temps[2] = {30000, 30000};
     uint64_t now = 1000, nextStep = 1000;
     uint16_t rnd = 0x2a55;
+    bool failShareRead = false;
     int failChip = -2;          // NACK writes of this chip and register while set
     uint8_t failReg = 0;
     uint64_t ioMs = 0;          // time each register transfer takes
@@ -110,6 +112,7 @@ struct Sim {
         return {sim,
             [](void *c, unsigned chip, uint8_t reg, uint8_t *v) {
                 Sim *x = of(c);
+                if (x->adcReadError && reg == 0x11) return -5;
                 *v = x->pump[chip].read(reg);
                 x->log.push_back({x->now, int(chip), false, reg, *v});
                 x->now += x->ioMs;
@@ -125,6 +128,8 @@ struct Sim {
             },
             [](void *c, unsigned chip, uint8_t reg, uint16_t *v) {
                 Sim *x = of(c);
+                if (x->failShareRead && chip == 1 && reg == sc8547a::kIbus.reg) return -5;
+                if (x->rejectRx && reg == 0x2e) return -5;
                 *v = uint16_t(x->pump[chip].read(reg) | x->pump[chip].read(uint8_t(reg + 1)) << 8);
                 x->log.push_back({x->now, int(chip), false, reg, *v});
                 x->now += x->ioMs;
@@ -142,6 +147,7 @@ struct Sim {
                 Sim *x = of(c);
                 x->routed = pump;
                 x->log.push_back({x->now, kRoute, true, 0, pump});
+                if (pump && x->rejectRoute) return -5;
                 return 0;
             },
             [](void *c, unsigned which, int *mc) { *mc = of(c)->temps[which]; return 0; },
@@ -313,9 +319,16 @@ void handshake() {
     const size_t vooc = sim.find(at, 0, 0x2b, is(0x81));
     // L2517-2525: D+/D- to the pump before the PHY is set up.
     assert(route < reset && vooc != SIZE_MAX && sim.routed && sim.routes(true) == 1);
+    for (int leg : {0, 1}) {
+        assert(sim.find(0, leg, 0x0d, is(0x70)) == SIZE_MAX);
+        assert(sim.find(0, leg, 0x05, [](uint16_t v) { return v & 0x80; }) == SIZE_MAX);
+    }
+    assert(sim.find(0, 0, 0x11, is(0x80)) < vooc);
+    assert(sim.find(0, 1, 0x09, is(0x03)) == SIZE_MAX);
     sim.handshake();
     assert(!sim.out.status.delivering);
     sim.flow(250);
+    for (int leg : {0, 1}) assert(sim.find(vooc, leg, 0x0d, is(0x70)) != SIZE_MAX);
     // L2694-2722: identified, gauge and curve fine: deliver, but the buck stays until the curve went out.
     assert(sim.out.status.delivering && !sim.out.status.needsBuckOff && sim.out.status.responded);
     sim.send(svooc(AskBatModel));
@@ -827,6 +840,26 @@ struct Bench {
 // later (V2256-2298); only then the current ramp, 500 mA a poll with the voltage held (V3767-3771, V4040-4094),
 // the secondary at 1.9 A of measured IBUS and the voltage servo. D+/D-, the VOOC PHY and the interrupt are not used.
 void ppsEntry() {
+    for (int loss = 0; loss < 4; ++loss) {
+        Bench test;
+        test.open(5000);
+        auto &master = test.sim.pump[0];
+        master.r[0x11] = 0;  // firmware reset after the hold
+        if (loss == 2) test.sim.adcReadError = true;
+        if (loss == 3) { test.sim.failChip = 0; test.sim.failReg = 0x11; }
+        test.run(500);
+        assert(!master.on() && test.requests.size() == 1);
+        if (loss < 2) {
+            assert(test.sim.s.adcRestores == 1 && master.r[0x11] == 0x80);
+            if (loss) master.r[0x11] = 0;
+            test.run(500);
+        }
+        if (!loss) assert(master.on());
+        else {
+            assert(!master.on() && !test.sim.out.status.needsBuckOff);
+            assert(!strcmp(test.sim.s.lastExit, loss == 2 ? "pump-adc-io" : "pump-adc-disabled"));
+        }
+    }
     Bench b;
     b.open(5000);
     const PumpStatus &st = b.sim.out.status;
@@ -835,9 +868,16 @@ void ppsEntry() {
     assert(b.sim.find(0, 0, 0x11, [](uint16_t v) { return v == 0x80; }) != SIZE_MAX);   // the ADC hold
     // The model's FCC: the cell row (little_cool_high_soc20, 4050/73); the target the one-pump limit.
     assert(st.ppsTargetMa == 4000 && st.ppsCellMa == 7300 && b.sim.s.adapterWatts() == 55);
+    const auto first = b.sim.log.size();
     b.run(499);
     assert(!b.sim.pump[0].on());
     b.run(1);
+    unsigned reads = 0;
+    for (size_t i = first; i < b.sim.log.size(); ++i) {
+        const Access &a = b.sim.log[i];
+        if (!a.write && a.chip == 0 && a.reg == sc8547a::kVbus.reg) reads++;
+    }
+    assert(reads == 1);
     assert(b.sim.pump[0].on() && b.requests.size() == 1 && !st.delivering);   // engaged at 8.4 V and 1 A
     const size_t ovp = b.sim.find(0, 0, 0x04, [](uint16_t v) { return v == 0x71; });
     const size_t wdt = b.sim.find(ovp, 0, 0x09, [](uint16_t v) { return v == 0x14; });
@@ -939,6 +979,7 @@ void ppsExhausted() {
     assert(st.end == PumpStatus::Declined && st.exhausted && !st.needsBuckOff && buckOffs == 1);
     assert(!strcmp(b.sim.s.lastExit, "entry-exhausted") && b.sim.find(0, 0, 0x07, chgOn) == SIZE_MAX);
     assert(b.requests.back().first == 5400);
+    assert(b.sim.s.rearmPumpMv > 0 && b.sim.s.rearmGaugeMv == b.sim.in.gauge.mv);
     b.sim.in.want.session = false;
     b.step();
     assert(b.sim.out.status.exhausted);
@@ -1066,13 +1107,24 @@ void ppsOvp() {
 // 21. VBUS_OVP in the first fault read after a leg was switched off is the load step of that stop: not latched.
 // The next one is. The cell row 2 A -> 1.5 A (P570-583) closes the secondary at 1.6 A of demand (L1502-1503).
 void ppsOvpOnStop() {
+    {
+        Bench loss; loss.open(5000); loss.run(10000);
+        const int shared = loss.sim.s.secondaryMa(0);
+        assert(shared > 0);
+        loss.sim.failShareRead = true; loss.run(500);
+        assert(loss.sim.s.secondaryMa(shared) == 0 && loss.sim.out.status.ppsTargetMa <= 4000);
+    }
     Bench b;
     b.sim.in.gauge = {true, 95, 250, 4500, 500, 0};
     b.sim.pump[0].vbatMv = b.sim.pump[1].vbatMv = 4500;
     b.open(5000);
     while (!b.sim.pump[1].on()) b.run(100);
+    b.run(1000);
+    const int previous = b.sim.s.secondaryMa(0);
+    assert(previous > 0);
     b.sim.in.gauge.mv = 4538;
     while (b.sim.pump[1].on()) b.run(100);
+    assert(b.sim.s.secondaryMa(previous) == 0 && b.sim.out.status.ppsTargetMa == 1500);
     b.sim.pump[0].r[0x0f] = 0x10;
     b.run(600);
     assert(b.sim.out.status.end == PumpStatus::Running && !b.sim.out.status.faulted && b.sim.pump[0].on());
@@ -1162,7 +1214,9 @@ void irqDefers() {
     assert(asked && feed.routes(true) == 1 && feed.find(mark, 0, 0x2b, zero) == SIZE_MAX);
     feed.failChip = -2;
     feed.s.gaugeBusy(false);
+    mark = feed.log.size();
     feed.stepNow();
+    for (int leg : {0, 1}) assert(feed.find(mark, leg, 0x0d, [](uint16_t v) { return v == 0x70; }) == SIZE_MAX);
     assert(feed.routes(true) == 2 && !strcmp(feed.s.lastRetry, "watchdog-feed-io") && feed.s.rehandshakes == 1);
     assert(feed.out.status.end == PumpStatus::Running && !feed.pump[0].on());
     printf("  irq: bad connection and feed failure finished in the next step\n");
@@ -1307,12 +1361,12 @@ void eightyWatts() {
         fast[0].mv = 3900;
         assert(fast == before);
     }
-    // From 21 to 35 C the voltage alone picks the step, below and above it the SOC at plug-in too: either side of each
+    // The OPD2413 private curve keeps the SOC limit on either side of each
     // boundary.
     struct Edge { int soc, temp; unsigned eighty, sixtySeven; };
     for (const Edge &e : {Edge{30, 159, 48, 48}, Edge{30, 160, 73, 61}, Edge{50, 209, 40, 40}, Edge{50, 210, 73, 61},
-                          Edge{50, 349, 73, 61}, Edge{50, 350, 61, 61}, Edge{56, 250, 73, 61}, Edge{100, 250, 73, 61},
-                          Edge{56, 349, 73, 61}, Edge{56, 350, 35, 35}, Edge{56, 200, 30, 30},
+                          Edge{50, 349, 73, 61}, Edge{50, 350, 61, 61}, Edge{56, 250, 30, 30}, Edge{100, 250, 20, 20},
+                          Edge{56, 349, 35, 35}, Edge{56, 350, 35, 35}, Edge{56, 200, 30, 30},
                           Edge{35, 200, 73, 61}, Edge{36, 200, 40, 40}}) {
         assert(entryCode(0x4b, e.soc, e.temp) == e.eighty);
         assert(entryCode(0x6c, e.soc, e.temp) == e.sixtySeven);
@@ -1380,7 +1434,7 @@ void temperature() {
         assert(code(sim) == e.code);
         sim.in.gauge.temp = 250;
         sim.flow(1000);
-        assert(code(sim) == 73 && sim.s.rehandshakes == 0);
+        assert(code(sim) == 30 && sim.s.rehandshakes == 0);
     }
     {   // What a trouble took away stays taken in another table.
         Sim sim;
@@ -1443,9 +1497,83 @@ void temperature() {
 int main() {
     frames();
     handshake();
+    for (int leg : {0, 1}) {
+        Sim sim;
+        sim.open();
+        sim.failChip = leg;
+        sim.failReg = 0x0d;
+        sim.handshake();
+        sim.run(250);
+        assert(sim.out.status.end == PumpStatus::Declined && !sim.out.status.delivering);
+        assert(!strcmp(sim.s.lastExit, "vooc-profile-failed") && !sim.routed);
+        assert(!sim.pump[0].on() && !sim.pump[1].on());
+    }
     notSvooc();
     armFailure();
     slowAdapter();
+    {
+        Sim sim;
+        sim.open();
+        sim.rejectRx = true;
+        sim.frame(0, 1);
+        sim.rejectRx = false;
+        sim.frame(0, 0);
+        sim.frame(0, 1);  // TX done, no received frame
+        sim.run(4500);
+        assert(sim.s.voocIrqs == 3 && sim.s.voocReadErrors == 1);
+        assert(sim.s.voocFirstFlags == 0 && sim.s.voocLastFlags == 1);
+        assert(!sim.out.status.responded && !sim.routed);
+        sim.in.want.attachment++;
+        sim.in.want.session = false;
+        sim.stepNow();
+        assert(!sim.s.voocIrqs && !sim.s.voocReadErrors && !sim.s.voocLastFlags);
+    }
+    for (bool retry : {false, true}) {
+        Sim sim;
+        sim.rejectRoute = !retry;
+        sim.open();
+        if (retry) {
+            sim.rejectRoute = true;
+            sim.run(500);
+            sim.in.voocHintAt = sim.now;
+            sim.run(4000);
+        }
+        assert(sim.out.status.end == PumpStatus::Failed && !sim.routed);
+        assert(sim.s.exits == 1 && !strcmp(sim.s.lastExit, "phy-arm-failed"));
+        assert(sim.routes(false) == 1 && sim.s.routeResult == -5);
+    }
+    {
+        Sim sim;
+        const auto arrival = sim.now;
+        sim.open();
+        sim.in.voocHintAt = arrival;  // queued before identification, delivered after arm
+        sim.run(4500);
+        assert(sim.routes(true) == 1 && !sim.routed);
+    }
+    {
+        Sim sim;
+        sim.open();
+        sim.run(500);
+        sim.in.voocHintAt = sim.now;
+        sim.run(4000);
+        assert(sim.routes(true) == 2 && !sim.out.status.responded && !sim.out.status.delivering);
+        sim.run(4500);  // Previous window's classification cannot rearm twice.
+        assert(sim.routes(true) == 2 && !sim.routed);
+        sim.in.want.attachment++;
+        sim.in.want.session = false;
+        sim.stepNow();
+        assert(!sim.s.voocArms && !sim.s.hintRetries && !sim.s.lastExit);
+    }
+    {
+        Sim sim;
+        sim.open();
+        sim.run(500);
+        sim.in.voocHintAt = sim.now;
+        sim.run(4000);
+        sim.handshake();
+        sim.flow(250);
+        assert(sim.out.status.responded && sim.out.status.delivering);
+    }
     delivering();
     full();
     protections();

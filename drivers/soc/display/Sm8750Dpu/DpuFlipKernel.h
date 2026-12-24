@@ -25,6 +25,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
 
 // Sm8750Dpu::callPlatformFunction: true when name is "Sm8750DpuFlip" (Sm8750DpuFlipClient.h), with *result set.
 bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
+bool dpIrqFunction(const OSSymbol *name, void *request, IOReturn *result);
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
 IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
 
@@ -35,6 +36,9 @@ uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the in
 
 // The panel worker calls these as a pair after the flip ladder has finished.
 void flipPanelBegin();
+bool flipDpActive();
+void flipColdBegin();
+void flipColdEnd();
 void flipPanelEnd(bool paused);
 
 }  // namespace sm8750dpu

@@ -65,6 +65,7 @@
 #include "UsbDomain.h"
 #include "UsbHostSurvey.h"
 #include "XhciHost.h"
+#include "UsbDpCombo.h"
 #include "SmmuIdentity.h"
 #include <Sm8750SmmuLock.h>
 #include "AppleDmaReadback.h"
@@ -1691,6 +1692,8 @@ void loanFailure(const char *step)
 
 // ---- the live host session (the switch's "host")
 struct LiveHost {
+  ComboOwner combo{};
+  DockDisplay<IOService> display{};
   bool active = false;
   SwitchResult sw;
   Probe pr;
@@ -1701,6 +1704,82 @@ struct LiveHost {
   unsigned changes = 0, sessions = 0;
 };
 LiveHost gLive;
+
+IOService *copyDockPort()
+{
+  auto *match = IOService::serviceMatching("Sm8750Dp");
+  if (!match) return nullptr;
+  auto *dp = IOService::copyMatchingService(match);
+  match->release();
+  return dp;
+}
+
+struct DockHal : KernelHal {
+  IOService *dp = nullptr;
+
+  bool snapshot(sm8750dp::DpRoute &r)
+  {
+    return dp && dp->callPlatformFunction(sm8750dp::kRouteFunction, false, &r, reinterpret_cast<void *>(sizeof(r)),
+                                          nullptr, nullptr) == kIOReturnSuccess;
+  }
+  bool current(uint64_t route)
+  {
+    sm8750dp::DpRoute r;
+    return snapshot(r) && r.parkedDp() && r.route == route;
+  }
+};
+
+bool dockSwitch(LiveHost &h)
+{
+  DockHal io;
+  const bool restoring = h.combo.installed;
+  sm8750dp::DpRoute route;
+  if (!restoring) {
+    io.dp = copyDockPort();
+    if (!io.snapshot(route) || !route.parkedDp()) {
+      if (io.dp) io.dp->setProperty("DpHostEntry", "no-route");
+      OSSafeReleaseNULL(io.dp);
+      note("dock: no negotiated DP route at stop");
+      return true;
+    }
+  }
+  sm8750usb::DpClocksRequest req;
+  req.owner = &h;
+  req.generation = h.sessions;
+  auto clocks = [&](bool acquire) {
+    req.acquire = acquire;
+    return gDwc3 && gDwc3->callPlatformFunction(sm8750usb::kDpClocksFunction, false, &req,
+                                                 nullptr, nullptr, nullptr) == kIOReturnSuccess;
+  };
+  if (io.dp) io.dp->setProperty("DpHostEntry", "no-clock-loan");
+  bool safe = !restoring;
+  if (pageVa(kQmp) && pageVa(kQmp + 0x1000) && pageVa(kQmp + 0x2000) &&
+      pageVa(sm8750hw::kGcc + kComboBcr) && pageVa(sm8750hw::kTcsrUsb3ClkRef) && clocks(true)) {
+    ParkedPhy<DockHal> phy{io, xhciAt(h.x).op};
+    safe = phy.change(h.combo, route);
+    if (!clocks(false)) safe = false;
+    if (io.dp) {
+      char entry[128];
+      snprintf(entry, sizeof entry, "route=%llu phy=%08x combo=%08x installed=%u safe=%u",
+               (unsigned long long)route.route, phy.entryPhy, phy.entryCombo, h.combo.installed, unsigned(safe));
+      io.dp->setProperty("DpHostEntry", entry);
+    }
+  }
+  note("dock: restore=%u select=%u safe=%u", unsigned(restoring), h.combo.installed, unsigned(safe));
+  OSSafeReleaseNULL(io.dp);
+  return safe;
+}
+
+bool stopApple(LiveHost &h)
+{
+  if (!h.display.park()) {
+    note("dock: DP has not drained, retaining host and shared PHY");
+    return false;
+  }
+  return appleDown(h.x) && (!h.combo.installed || dockSwitch(h)) && hostEnd(nullptr, h.sw, true);
+}
+
+
 
 // Host mode now (the switch, then our probe or Apple's xHCI). False: it did not work and the core is back in device mode.
 bool liveUp(LiveHost &h)
@@ -1747,12 +1826,15 @@ bool liveUp(LiveHost &h)
         return false;
       }
     }
+    // The optional probe does not grant ownership. ParkedPhy checks the
+    // halted host, clocks and route independently before every reset.
+    if (!dockSwitch(h)) { loanFailure("combo-restore"); gReturnSafe = false; return false; }
     traceStep(trace::kApple);
     const int started = nowMs() >= gHostDeadline ? 0 : appleUpBounded(gHostDeadline, h.x);
     if (started != 1) {
       loanFailure(started < 0 ? "apple-start-unconfirmed" : "apple-start");
       if (started < 0) { gReturnSafe = false; note("usb-a2b Apple start unconfirmed; held for boot guard"); }
-      else gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
+      else gReturnSafe = stopApple(h);
       return false;
     }
     const XhciAt at = xhciAt(h.x);
@@ -1770,7 +1852,7 @@ bool liveUp(LiveHost &h)
     if (notReady) {
       note("usb-a2d Apple ready USBCMD %08x USBSTS %08x ports %u PPC %u powered %u", cmd, sts, h.x.maxPorts, h.x.ppc, portsPowered);
       loanFailure(notReady);
-      gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
+      gReturnSafe = stopApple(h);
       return false;
     }
     const AppleDmaReadback dma = appleDmaReadback(gHal, h.x);
@@ -1779,12 +1861,15 @@ bool liveUp(LiveHost &h)
          !dmaFailure, (unsigned long long)dma.dcbaap, (unsigned long long)dma.erstba, (unsigned long long)dma.erdp, (unsigned long long)dma.crcr);
     if (dmaFailure) {
       loanFailure(dmaFailure);
-      gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
+      gReturnSafe = stopApple(h);
       return false;
     }
     traceStep(trace::kAppleUp);
     gTraceFastUntil = nowMs() + 10000;
     appleWatchBegin(h.x, h.apple);
+    // AUX competes for the same exclusive DWC3 clock loan as dockSwitch.
+    // Admit it only after host readiness and DMA coverage are established.
+    h.display.ready(copyDockPort);
   } else {
     h.pr = Probe();
     if (!xhciProbe(h.pr)) {
@@ -1813,6 +1898,8 @@ bool liveUp(LiveHost &h)
 void livePoll(LiveHost &h)
 {
   if (gArgs.handoff == 6) {
+    // The DP service may have registered after the Apple DMA checks.
+    h.display.ready(copyDockPort);
     appleTick(h.x, h.apple);
     return;
   }
@@ -1852,7 +1939,7 @@ bool liveDown(LiveHost &h)
   if (gArgs.handoff == 6) {
     appleLine("at the end", appleState(h.x));
     applePmLine("at the end");
-    gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
+    gReturnSafe = stopApple(h);
   } else {
     gReturnSafe = hostEnd(&h.pr, h.sw, true);
   }

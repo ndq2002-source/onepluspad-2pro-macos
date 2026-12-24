@@ -11,19 +11,25 @@
 #include "ChargeLevers.h"
 
 namespace erhaipower {
-// qcom_battmgr_retry_slot: a route's retries from stable raised power, in
-// slots after the input became stable (30, 120, 480 s); without a quota for
+// qcom_battmgr_retry_slot: a route's retries, in
+// slots (30, 120, 480 s); without a quota for
 // a route that delivered during this attachment.
 struct RetrySlots {
-    static constexpr uint64_t firstMs = 30000;
+    static constexpr uint64_t firstMs = 30000, secondMs = 120000;
+    static constexpr uint64_t slots[] = {firstMs, secondMs, 480000};
+    static uint64_t spacing(unsigned i) { return i ? slots[i] - slots[i - 1] : slots[0]; }
     bool delivered = false;
     bool restore = false;             // a recharge brings this route back: its next slot is now
     unsigned attempts = 0, recovery = 0;
     uint64_t next = 0;
 
     void deliveredNow(uint64_t now) { delivered = true; recovery = 0; next = now + firstMs; }
+    bool takeNow(uint64_t now) {
+        if (attempts >= 3) return false;
+        if (++attempts < 3) next = now + spacing(attempts);
+        return true;
+    }
     bool take(uint64_t now, uint64_t stableSince) {
-        static const uint64_t slots[] = {30000, 120000, 480000};
         if (delivered) {
             if (!restore && now < next) return false;
             next = now + slots[recovery];
@@ -33,8 +39,7 @@ struct RetrySlots {
         if (attempts >= 3) return false;
         const uint64_t due = attempts ? next : stableSince + slots[0];
         if (now < due) return false;
-        const unsigned at = attempts++;
-        if (attempts < 3) next = now + slots[at + 1] - slots[at];
+        if (++attempts < 3) next = now + spacing(attempts);
         return true;
     }
 };
@@ -93,14 +98,16 @@ struct PumpRoute {
     uint64_t detectedAt = 0;
     bool guessTried = false;          // the one try at a guessed source was made
     bool brickIdTried = false;        // a BrickID probe owns one try until there is a PHY answer
-    // PPS (erhai_pps.c). No hold-off at 5 V: a session that fails hands the
-    // input to the fixed contract, and PPS comes back from it in its retry
-    // slots; without a fixed contract it is tried again at once.
+    uint64_t voocHintUsedAt = 0;      // PD_SVOOC / fastType hint already acted on for this attachment
+    // A failed PPS session gives the fixed contract priority. Even if
+    // that also fails, keep ordinary charging between retry slots.
     struct {
         RetrySlots slots;
         bool reserved = false;        // a retry tears the fixed contract down
         uint64_t reserveUntil = 0;
-        bool fellBack = false;        // the last session ended without a normal end: the fixed contract goes first
+        uint64_t fixedSince = 0;       // continuous observed 9 V after PPS entry exhaustion
+        bool exhaustionRetried = false; // one reservation per attachment, including cancelled ones
+        uint64_t fellBackAt = 0;        // the last session ended without a normal end: the fixed contract goes first
         bool waiting = false;         // may open once the cell side holds its plan (the source stays at 5 V meanwhile)
         uint64_t waitSince = 0;
         bool started = false;         // the open session's entry sequence went out
@@ -135,7 +142,7 @@ struct Supply {
     static constexpr uint32_t standbyUA = 500000;     // USB PD pSnkStdby, 2.5 W at 5 V
     static constexpr uint32_t maxUV = 11000000;
     static constexpr uint32_t defaultMv = 5000;
-    static constexpr uint64_t backoffMaxMs = 480000;
+    static constexpr uint64_t backoffMaxMs = RetrySlots::slots[2];
     // The raised contracts. A fixed PDO counts as risen at 7.5 V and gets
     // oplus_wired_pd_config_work's 15 s; QC at 8.0 V within 350 ms
     // (oplus_chg_8350_set_qc_config: write 9 V, sleep 350 ms, check).
@@ -163,6 +170,11 @@ struct Supply {
     uint32_t lockedUA = 0;            // the raised contract's input current taken at entry, board-capped
     uint32_t iclSaved = 0;            // the input limit found before the first write
     bool iclTouched = false, pdoTouched = false, qcTouched = false, aiclDone = false;
+    enum FixedFailure : uint8_t { None, WriteFailed, NoRise, Dropped, OverVoltage };
+    FixedFailure fixedFailure = None;
+    uint32_t fixedFailures = 0;
+    int fixedWriteResult = 0;
+    bool fixedActive = false, fixedRollback = false;
     uint64_t takenAt = 0;             // when the raised request was known applied, 0 not yet
     uint64_t backoffUntil = 0, backoffMs = 0;
     bool capsKnown = false;
@@ -192,17 +204,33 @@ struct Supply {
     // (whose firmware answers HVDCP too but takes no QC voltage request).
     bool qcSource(const Source &s) const { return s.hvdcp && s.portKnown && !s.pd && !pump.evidence; }
 
-    void leave() { path = Base; takenAt = 0; aiclDone = false; }
-    void fail(uint64_t now) {
+    void leave() { fixedActive = false; path = Base; takenAt = 0; aiclDone = false; }
+    void clearFailures() {
+        fixedFailures = 0; fixedFailure = None; fixedWriteResult = 0;
+        backoffMs = backoffUntil = 0;
+    }
+    void fail(uint64_t now, FixedFailure cause, int result = 0) {
+        if (path == Fixed9) {
+            fixedFailure = cause;
+            fixedRollback = true;
+            fixedWriteResult = result;
+            if (fixedFailures != ~0u) fixedFailures++;
+        }
+        // When both raises fail, protect the working 5 V input from repeated 500 mA transitions.
+        // Use qcom_battmgr_retry_slot's initial spacing, then keep the capped retry for recovery.
+        if (path == Fixed9 && cause == NoRise && pump.pps.fellBackAt && !pump.pps.slots.delivered) {
+            backoffMs = fixedFailures <= 3 ? RetrySlots::spacing(fixedFailures - 1) : backoffMaxMs;
+        } else {
+            backoffMs = backoffMs ? (backoffMs * 2 < backoffMaxMs ? backoffMs * 2 : backoffMaxMs) : configMs;
+        }
         leave();
-        backoffMs = backoffMs ? (backoffMs * 2 < backoffMaxMs ? backoffMs * 2 : backoffMaxMs) : configMs;
         backoffUntil = now + backoffMs;
     }
     // Removal ends the attachment. The ICL vote is restored once more while
     // offline before it is forgotten: the firmware keeps it across a removal.
     void unplug() {
         leave();
-        lockedUA = 0; backoffMs = backoffUntil = 0;
+        lockedUA = 0; fixedRollback = false; clearFailures();
         capsKnown = false; adapter = ~0u;
         qcProbed = false;
         pump = {};
@@ -214,7 +242,7 @@ struct Supply {
         if (s.listed) {
             uint32_t sig = 2166136261u;
             for (unsigned i = 0; i < f.port.pdos; ++i) sig = (sig ^ f.port.pdo[i]) * 16777619u;
-            if (capsKnown && sig != caps) backoffMs = backoffUntil = 0;
+            if (capsKnown && sig != caps) clearFailures();
             caps = sig; capsKnown = true;
         }
         if (f.usb.adapterType != adapter) { adapter = f.usb.adapterType; aiclDone = false; }
@@ -225,9 +253,14 @@ struct Supply {
             const bool gone = path == Fixed9 ? s.portKnown && (!s.pd || (s.listed && !s.fixedUA)) :
                 !s.hvdcp || (s.portKnown && s.pd) || pump.evidence;
             if (!allowed || gone) leave();
-            else if (f.usb.vbusUV >= maxUV || (takenAt && !risen(f) && now >= takenAt + contract().riseMs)) fail(now);
-            else if (risen(f)) backoffMs = backoffUntil = 0;
-        } else if (allowed && !hold && !suspended && now >= backoffUntil && f.usb.iclUA && (s.fixedUA || qcSource(s))) {
+            else if (f.usb.vbusUV >= maxUV) fail(now, OverVoltage);
+            else if (risen(f)) {
+                fixedActive = path == Fixed9;
+                clearFailures();
+            } else if (fixedActive) fail(now, Dropped);
+            else if (takenAt && now >= takenAt + contract().riseMs) fail(now, NoRise);
+        } else if (allowed && !hold && !suspended && !fixedRollback &&
+                   now >= backoffUntil && f.usb.iclUA && (s.fixedUA || qcSource(s))) {
             if (s.fixedUA) {
                 path = Fixed9;
                 lockedUA = s.fixedUA < boardMaxUA ? s.fixedUA : boardMaxUA;
@@ -307,7 +340,7 @@ struct Supply {
         }
         if (pdoTouched && l.same(Pdo, defaultMv) && f.usb.vbusUV < fixed9.risenUV) pdoTouched = false;
         if (qcTouched && l.same(Qc, defaultMv) && f.usb.vbusUV < fixed9.risenUV) qcTouched = false;
-        if (iclTouched && !pdoTouched && !qcTouched && l.same(Icl, iclSaved)) iclTouched = false;
+        if (iclTouched && !pdoTouched && !qcTouched && l.same(Icl, iclSaved)) iclTouched = fixedRollback = false;
     }
 };
 }

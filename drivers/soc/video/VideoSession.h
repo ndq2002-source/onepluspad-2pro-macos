@@ -81,7 +81,7 @@ enum Stage : unsigned {
 };
 struct Result {
   int error = 0, close = 0;
-  unsigned stage = 0, failedStage = 0, psc = 0, etb = 0, ebd = 0, decoded = 0, releases = 0, rawReturns = 0;
+  unsigned stage = 0, failedStage = 0, psc = 0, etb = 0, ebd = 0, decoded = 0, releases = 0, rawReturns = 0, corrupt = 0;
   uint32_t rawIndex = ~0u, rawBytes = 0;
   uint32_t errorType = 0, errorFlags = 0, errorPort = 0, errorId = 0, errorHeader = 0;
   bool checksum = false, drainAck = false, last = false, stopRaw = false, stopInput = false, closed = false;
@@ -134,7 +134,7 @@ public:
   bool failClosedCleanup = false, recoverCleanup = false, coreFatal = false;
   int cleanupError = 0;
   uint32_t stopPending = 0, picture = 0, errorSerial = 0;
-  bool frameError = false, batchNoOutput = false;
+  bool frameError = false, frameCorrupt = false, batchNoOutput = false;
   uint64_t deadline = 0;
   uint32_t sessionId = kSessionId;
   uint64_t token = kTimestamp;
@@ -494,6 +494,7 @@ public:
     }
     picture = 0;
     frameError = false;
+    frameCorrupt = false;
     batchNoOutput = false;
     // Prefer the firmware's specific error code to the generic command carrying SESSION_ERROR.
     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
@@ -520,9 +521,22 @@ public:
         if (pass == 1) {
           if (recoverCleanup)
             continue;
-          if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
+          if (type == 0x06000001 || type == 0x06000004) {
             frameError = true;
             fail(kErrHfi, type, flags, port, p[5], b[2]);
+          } else if (type == 0x06000002) {
+            // HFI_INFO_DATA_CORRUPT (Linux iris_hfi_gen2_defines.h, iris_hfi_gen2_response.c):
+            // non-fatal per-picture info on port 2 in streaming mode (deliver concealed full frame
+            // or hand empty RAW to caller as no-output); non-streaming self-tests still fail closed.
+            if (streaming && rawStarted && port == 2 && (flags & kHfiFwInformation)) {
+              frameCorrupt = true;
+              if (!r.corrupt++)
+                o.hw.note("V4 streaming data-corrupt session %08x port %u flags %08x etb %u decoded %u",
+                          sessionId, port, flags, r.etb, r.decoded);
+            } else {
+              frameError = true;
+              fail(kErrHfi, type, flags, port, p[5], b[2]);
+            }
           }
           if (type == 0x06000006) {
             if (!drainSent)
@@ -771,7 +785,8 @@ public:
         if (!rawStarted || v[6] || b->readonly || frameError) {
           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
         }
-        if (isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) {
+        if ((isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) ||
+            (frameCorrupt && rec && rec->phase == stream::Phase::Submitted)) {
           if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
             fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
           }
@@ -779,6 +794,9 @@ public:
           ++outputCount; ++r.decoded;
           deadline = o.hw.nowUs() + 5000000;
           return;
+        }
+        if (frameCorrupt && returnedToken) {
+          fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
         }
         // Streaming non-LAST empty RAW without NOSHOW (iris_hfi_gen2_response.c:393-396): recycle buffer.
         if (!(r.drainAck && r.last) && buffer(*b)) return;

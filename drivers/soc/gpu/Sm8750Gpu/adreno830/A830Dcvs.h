@@ -160,7 +160,7 @@ private:
     /* boosts */
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* a boost's cap and its end */
-    uint64_t touchUntil_=0;
+    uint64_t touchUntil_=0, touchQuietUntil_=0;
     /* hooks */
     uint32_t submits_=0,seenSubmits_=0,inputEvents_=0,inputSeen_=0,parked_=0;
     uint64_t lastSubmitNs_=0;

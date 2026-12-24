@@ -56,6 +56,7 @@ constexpr uint32_t kTopIntrClear = 0x018;
 constexpr uint32_t kVsyncIntf1 = 1u << 27, kUnderrunBits = 1u << 26 | 1u << 28;
 // MDSS HW_INTR_STATUS bit 0: the DPU (its hwirq 0); the MDSS line is GIC SPI 83, level high (DT display-subsystem@ae00000).
 constexpr uint32_t kMdssIntrMdp = 1u << 0;
+constexpr uint32_t kMdssIntrDp = 1u << 12;   // sm8750.dtsi:4353, DP0
 constexpr uint32_t kSpiMdss = 83;
 constexpr uint32_t kFormatAlphaEnable = 1u << 8;   // SRC_FORMAT SRCC3_EN: per-pixel alpha
 constexpr uint32_t kFourccBgra = 0x42475241u;      // 'BGRA'
@@ -64,15 +65,30 @@ constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiple
 // Linux drm/msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS (dpu_encoder_phys_vid_wait_for_tx_complete).
 constexpr uint32_t kLatchTimeoutMs = 84;
 
-// The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
-// stray (the caller's storm guard counts it).
+// Synchronous child, supplied only while its owner holds power and protects
+// context through return. True means the child serviced its own source.
+struct DpIrq {
+  bool (*service)(void *);
+  void *context;
+};
+
+struct MdssResult {
+  uint32_t dpu;
+  bool dpHandled;
+  bool stray() const { return !dpu && !dpHandled; }
+};
+
+// msm_mdss.c:91-116 takes one snapshot, highest child first. A declined
+// or absent DP client must not suppress a pending panel interrupt.
 template <class Rd, class Wr>
-uint32_t serviceIrq(Rd rd, Wr wr)
+MdssResult serviceIrq(Rd rd, Wr wr, DpIrq dp = {})
 {
-  if (!(rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) return 0;
+  const uint32_t pending = rd(kMdss + kMdssIntrStatus);
+  const bool handled = (pending & kMdssIntrDp) && dp.service && dp.service(dp.context);
+  if (!(pending & kMdssIntrMdp)) return {0, handled};
   const uint32_t mine = rd(kMdp + kTopIntrStatus) & rd(kMdp + kTopIntrEn);
   if (mine) wr(kMdp + kTopIntrClear, mine);
-  return mine;
+  return {mine, handled};
 }
 
 // --------------------------------------------------------------------------------------------------------------- the path
@@ -363,6 +379,7 @@ class Flipper {
   FlipPath path;
   State state = State::off;
   bool smmuOn = false;
+  uint32_t enabledTcr2 = 0;
   smmu::BankPlan plan;
   smmu::BankRegs found;
   smmu::Tables tables;
@@ -775,7 +792,8 @@ class Flipper {
 
   // Step 3 (and 4): the bank in place. smmuLevel: sm8750-dpu-smmu; identityVerified: the boot loader's tables (when translation is on)
   // map the boot framebuffer to itself.
-  bool smmuStart(const SmmuSurvey &m, bool identityVerified)
+  using ReserveDp = void (*)(const SmmuSurvey &, const smmu::BankPlan &, const smmu::Tables &);
+  bool smmuStart(const SmmuSurvey &m, bool identityVerified, ReserveDp reserveDp = nullptr)
   {
     SmmuIo io{hw};
     const uint32_t idr0 = io.rd(smmu::kIdr0), idr2 = io.rd(smmu::kIdr2);
@@ -796,6 +814,7 @@ class Flipper {
       hw.note("smmu: our own table does not translate as built: not taken");
       return false;
     }
+    if (cfg.level == 4 && reserveDp) reserveDp(m, plan, tables);
     found = smmu::readBank(io, plan.cb);
     if ((found.sctlr & smmu::kSctlrM) != (route(m) == Route::bankOn ? smmu::kSctlrM : 0u)) {
       hw.note("smmu: bank %u's SCTLR changed since the survey (now %08x): not taken", plan.bank, found.sctlr);
@@ -813,6 +832,7 @@ class Flipper {
               r.farHi, r.farLo, r.fsynr0, r.watchedUs, r.restored ? "back as found" : "NOT as found", now.sctlr, now.ttbr0hi, now.ttbr0lo);
       return false;
     }
+    enabledTcr2 = now.tcr2;
     smmuOn = true;
     hw.note("smmu: translation on in place: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; fsr 0 for %u us of the display's "
             "own fetches", now.sctlr, now.tcr, now.tcr2, now.ttbr0hi, now.ttbr0lo, now.mair0, r.watchedUs);
@@ -955,7 +975,7 @@ class Flipper {
   }
 
   // The steps of cfg.level, in order; a failure stops them. Level 4 ends ready to serve.
-  bool ladder(const Survey &s, const SmmuSurvey &m, bool identityVerified)
+  bool ladder(const Survey &s, const SmmuSurvey &m, bool identityVerified, ReserveDp reserveDp = nullptr)
   {
     st.windowStartUs = hw.nowUs();
     if (!pages) {
@@ -978,7 +998,7 @@ class Flipper {
       hw.note("B1b step 2 passed; the next image takes sm8750-dpu-flip=3");
       return true;
     }
-    if (!smmuStart(m, identityVerified)) {
+    if (!smmuStart(m, identityVerified, reserveDp)) {
       fail("the SMMU bank was not taken");
       return false;
     }

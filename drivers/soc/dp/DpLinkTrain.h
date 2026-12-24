@@ -82,11 +82,11 @@ constexpr DpDrive clampDpDrive(unsigned swing, unsigned preemphasis)
 }
 
 enum class DpTrainStatus : uint8_t {
-  Trained, InvalidPinLanes, InvalidCaps, AuxError, PhyError, ClockRecoveryFailed, ChannelEqualizationFailed,
+  Trained, InvalidPinLanes, InvalidCaps, AuxError, PhyError, ClockRecoveryFailed, ChannelEqualizationFailed, NotStarted,
 };
 
 struct DpTrainResult {
-  DpTrainStatus status;
+  DpTrainStatus status = DpTrainStatus::NotStarted;
   DpAuxStatus auxStatus = DpAuxStatus::Ack;
   DpLink link;   // last attempted configuration
   unsigned attempts = 0;
@@ -176,7 +176,7 @@ struct TrainAttempt {
 
   bool setDrive()
   {
-    return io.setPhy(result.link.rateKhz, result.link.lanes, drive.swing, drive.preemphasis);
+    return io.setPhy(result.link.rateKhz, result.link.lanes, drive.swing, drive.preemphasis, caps);
   }
 
   DpTrainStatus adjustDrive(DpDrive next)
@@ -192,7 +192,7 @@ struct TrainAttempt {
   DpTrainStatus phase(DpTrainingPattern pattern)
   {
     const bool cr = pattern == DpTrainingPattern::Tps1;
-    io.setPattern(pattern);
+    if (!io.setPattern(pattern)) return DpTrainStatus::PhyError;
     const uint8_t lane = dpcdLaneSet(drive);
     const uint8_t settings[] = {dpcdPattern(pattern), lane, lane, lane, lane};
     if (!write(kPatternSet, settings, 1 + result.link.lanes)) return DpTrainStatus::AuxError;
@@ -240,12 +240,12 @@ struct TrainAttempt {
     // the source pattern and try to retire the sink pattern, preserving the first AUX error.
     const uint8_t disabled = 0;
     const DpAuxStatus stopped = io.auxWrite(kPatternSet, &disabled, 1);
-    io.setPattern(DpTrainingPattern::Disabled);
+    const bool retired = io.setPattern(DpTrainingPattern::Disabled);
     if (status != DpTrainStatus::AuxError && stopped != DpAuxStatus::Ack) {
       result.auxStatus = stopped;
       return DpTrainStatus::AuxError;
     }
-    return status;
+    return retired || status == DpTrainStatus::AuxError ? status : DpTrainStatus::PhyError;
   }
 };
 
@@ -274,8 +274,8 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 } // namespace dp_train_detail
 
 // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
-// the full length), setPhy(rateKhz, lanes, swing, preemphasis) returning bool,
-// setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
+// the full length), setPhy(rateKhz, lanes, swing, preemphasis, caps) returning bool,
+// setPattern(DpTrainingPattern) returning bool and delayUs(us). The adapter owns power and timing
 // prerequisites. The model trains one upstream link up to the board's HBR3.
 template <typename Io>
 DpTrainResult trainDpLink(Io &io, unsigned pinLanes)

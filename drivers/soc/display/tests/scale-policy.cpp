@@ -168,8 +168,32 @@ static void testBilinearScaler()
     }
 }
 
+static void testExternalHiDPI()
+{
+    constexpr int sw = 5120, sh = 2880, dw = 3840, dh = 2160;
+    Tables tables;
+    tables.init();
+    std::vector<uint32_t> src(sw * sh), buf(sw * 2), out(dw + 2);
+    for (int y = 0; y < sh; ++y)
+        for (int x = 0; x < sw; ++x)
+            src[y * sw + x] = 0xff000000u | (x < sw / 2 ? 0xffu : 0xff00u) | (y < sh / 2 ? 0u : 0xff0000u);
+    RowSource source{reinterpret_cast<const uint8_t *>(src.data()), sw * 4, sw, sh, kFormatBGRA};
+    auto g = gopscale::resolve({}, sw, sh, dw, dh);
+    std::vector<gopscale::Axis> map(dw);
+    for (int x = 0; x < dw; ++x) map[x] = gopscale::axis(x, 0, dw, 0, sw);
+    std::vector<uint8_t> raw(sw * 8);
+    gopscale::Rows cache{buf.data(), buf.data() + sw, -1, -1};
+    for (int y : {0, dh - 1}) {
+        gopscale::row(out.data() + 1, raw.data(), y, 0, dw, source, g, map.data(), cache, tables);
+        CHECK(!out.front() && !out.back());
+        CHECK(out[1] == src[y ? sw * (sh - 1) : 0] && out[dw] == src[y ? sw * sh - 1 : sw - 1]);
+        CHECK(out[dw / 2] == out[1] && out[dw / 2 + 1] == out[dw]);
+    }
+}
+
 int main()
 {
+    testExternalHiDPI();
     testPlanPolicy();
     testBilinearScaler();
     std::printf("scaled retry, CPU bilinear fallback, no-VBL-spin and 200%% equivalence: %u failure(s)\n", failures);

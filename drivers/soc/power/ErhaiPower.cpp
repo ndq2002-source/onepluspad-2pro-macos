@@ -26,8 +26,9 @@
 
 namespace erhaipower {
 constexpr uint32_t pdUp = 0x1fffffff;
-constexpr unsigned slots = 32;
+constexpr unsigned slots = kPowerInboxSlots;
 struct Frame {
+    uint64_t receivedAt;   // a delayed inbox drain must not refresh a stale VOOC hint
     uint32_t epoch, pd, size;
     uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
 };
@@ -222,6 +223,7 @@ static void link(void *, int up) {
 }
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
+    const uint64_t receivedAt = uptimeMs();
     uint32_t owner = pbat_le32(bytes), generation;
     if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER &&
          !(portEvents && owner == USBC_PAN_OWNER) && owner != kPenHboostOwner) ||
@@ -229,6 +231,7 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     IOLockLock(runtime.lock);
     if (runtime.up && runtime.count < slots) {
         Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
+        f.receivedAt = receivedAt;
         f.epoch = runtime.epoch; f.pd = generation; f.size = size;
         memcpy(f.bytes, bytes, size);
     } else ++runtime.dropped;
@@ -243,6 +246,7 @@ struct Session {
     int32_t cycles, auth, hmac;
     bool ready, subscribe, awaitingSubscription, readingPdos, attemptedPdos, firstQuery;
     uint64_t deadline, refresh, slowRefresh, contractRefresh;
+    uint64_t pdSvoocAt;
     uint64_t readAt[PbmFields];    // when each battery manager field was last answered
     PbmState battery;
     Sm8750ChargeContract contract;
@@ -277,12 +281,14 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     sm8750_contract_link(&session.contract, ready);
     session.contract.connector = ERHAI_UCSI_CONNECTOR;
     session.port.enable = ready && portEvents;
+    if (portEvents) number("PanAckDrops", 0);
     ++observationGeneration;
     session.subscribe = ready; session.firstQuery = true;
     flag("ChargerServiceReady", ready);
     flag("TelemetryValid", false);
     flag("ConnectorStatusKnown", false); flag("AdapterContractKnown", false);
     number("ChannelGeneration", epoch); number("ChargerGeneration", pd);
+    number("LastPdSvoocNotifyUptimeMS", session.pdSvoocAt, 64);
     number("BatteryFieldsValid", 0, 64);
     clearMeasurements(); connector(uptimeMs());
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
@@ -316,6 +322,7 @@ static const struct { const char *name; int id; bool signedValue; } measurements
     {"USBInputLimitRaw", PbmUsbInputLimit, false},
     {"USBType", PbmUsbType, false},
     {"USBAdapterType", PbmUsbAdapter, false},
+    {"USBFastType", PbmUsbFastType, false},
     {"USBRealType", PbmUsbRealType, false},
     {"USBPlugDetected", PbmUsbCid, false},
     {"FirmwareChargeLimitUA", PbmChargeLimit, false},
@@ -367,6 +374,7 @@ static void connector(uint64_t now) {
 }
 static void sample(uint64_t now) {
     PbmState &b = session.battery;
+    number("LastPdSvoocNotifyUptimeMS", session.pdSvoocAt, 64);
     number("BatteryFieldsValid", b.valid, 64); number("RefreshCycles", b.cycles_done);
     number("BatteryReplies", b.responses); number("BatteryErrors", b.errors);
     number("BatteryTimeouts", b.timeouts); number("IgnoredBatteryMessages", b.ignored);
@@ -425,9 +433,11 @@ static void dispatch(const Frame &f, uint64_t now) {
     }
     Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
+        const unsigned dropped = session.port.dropped;
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
             sm8750_contract_refresh(&c);
             sm8750_port_publish(f.bytes, f.size);
+            if (session.port.dropped != dropped) number("PanAckDrops", session.port.dropped);
         }
         return;
     }
@@ -448,7 +458,9 @@ static void dispatch(const Frame &f, uint64_t now) {
         const unsigned asked = b.in_flight ? b.cursor : PbmFields;
         int result = erhai_battery_receive(&b, f.bytes, f.size);
         if (asked < PbmFields && (result == PbmAnswer || result == PbmCycleDone) && pagani_bm_has(&b, asked))
-            session.readAt[asked] = now;
+            session.readAt[asked] = asked == PbmUsbFastType ? f.receivedAt : now;
+        if (result == PbmNotified && b.last_notification == PBM_NOTIFY_PD_SVOOC)
+            session.pdSvoocAt = f.receivedAt;
         if (result == PbmEnabled) session.awaitingSubscription = false;
         // A sink on the port wants VBUS, or it is gone (qcom_battmgr notification 0x50/0x51).
         if (result == PbmNotified && (b.last_notification == PBM_NOTIFY_OTG_ENABLE || b.last_notification == PBM_NOTIFY_OTG_DISABLE))
@@ -505,6 +517,10 @@ static Facts facts(uint64_t now) {
         f.port.pdos = c.pdos < 7 ? c.pdos : 7;
         for (unsigned i = 0; i < f.port.pdos; ++i) f.port.pdo[i] = c.source_pdo[i];
     }
+    f.usb.sleptMs = asleep;
+    f.usb.voocHintAt = voocRetryHint(classify(f, s.model.fixedMv),
+                                     has(PbmUsbFastType) ? v[PbmUsbFastType] : -1,
+                                     s.readAt[PbmUsbFastType], s.pdSvoocAt);
     f.limit = chargeLimitNow();
     f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
     f.inputSuspend = __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
@@ -545,7 +561,7 @@ static void publishLastCharge(const ChargeSummary &c) {
     if (data) data->release();
     d->release();
 }
-static void telemetry(uint64_t clock) {
+static void telemetry(uint64_t clock, const Facts &f) {
     const ChargeModel &m = session.model;
     OSDictionary *d = OSDictionary::withCapacity(32);
     if (!d) return;
@@ -554,7 +570,18 @@ static void telemetry(uint64_t clock) {
     };
     put("Path", m.supply.path);
     put("PathReason", m.supply.reason);
+    put("FixedFailures", m.supply.fixedFailures);
+    put("FixedFailure", m.supply.fixedFailure);
+    put("FixedWriteResult", m.supply.fixedWriteResult);
+    d->setObject("FixedActive", m.supply.fixedActive ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("FixedRollbackPending", m.supply.fixedRollback ? kOSBooleanTrue : kOSBooleanFalse);
     put("CellPhase", m.cell.phase);
+    d->setObject("FullStopConfirmed", m.fullStopConfirmed(f) ? kOSBooleanTrue : kOSBooleanFalse);
+    if (m.full()) {
+        put("RechargeMV", m.cell.rechargeMv);
+        put("RechargeSamples", m.cell.rechargeCount);
+    }
+    d->setObject("PPSExhaustionRetried", m.supply.pump.pps.exhaustionRetried ? kOSBooleanTrue : kOSBooleanFalse);
     put("ChargeLimit", chargeLimitNow());
     d->setObject("Held", m.held ? kOSBooleanTrue : kOSBooleanFalse);
     applied(d, "ChargeEnable", ChgEn); applied(d, "FloatMV", Fv); applied(d, "ChargeUA", Fcc);
@@ -564,6 +591,10 @@ static void telemetry(uint64_t clock) {
     applied(d, "FastchgAllow", FastAllow); applied(d, "PPSModeInit", CpInit); applied(d, "PPSBypass", Mos);
     const PumpWant &want = m.pumpWant;
     put("PumpKind", want.kind);
+    if (want.session && want.kind == PumpWant::Pps && f.pump.seen == want.sequence && f.pump.ppsReady) {
+        put("PPSCellMA", f.pump.ppsCellMa);
+        put("PPSTargetMA", f.pump.ppsTargetMa);
+    }
     if (want.ppsLimitMa) {
         put("PPSMinMV", want.ppsMinMv); put("PPSMaxMV", want.ppsMaxMv); put("PPSLimitMA", want.ppsLimitMa);
     }
@@ -630,7 +661,7 @@ static void charge(uint64_t now) {
     }
     keepAwake(!f.stop && !f.inputSuspend && m.online && !m.computerPort(f) && !m.full() && !m.held);
     if (wasOnline && !m.online) publishLastCharge(m.lastCharge);
-    telemetry(clock);
+    telemetry(clock, f);
 }
 
 static void pump(uint64_t now) {
@@ -646,14 +677,9 @@ static void pump(uint64_t now) {
     IOLockUnlock(runtime.lock);
     if (recheck) s.refresh = 0;
     if (portEvents) {
-        uint8_t pending = s.port.pending;
-        uint8_t enable = s.port.enable;
-        unsigned n = usbc_pan_next(&s.port, bytes);
-        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) {
-            s.port.in_flight = 0;
-            s.port.pending = pending;
-            s.port.enable = enable;
-        }
+        usbc_pan_send(&s.port, [](const uint8_t *data, unsigned length) {
+            return sm8750_adsp_send(runtime.channel, data, length);
+        });
     }
     if (s.subscribe) {
         unsigned size = pagani_bm_enable_request(bytes);
@@ -739,6 +765,8 @@ static void feedPump(uint64_t now) {
     auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
     PumpFeed feed = {};
     feed.want = session.model.pumpWant;
+    if (feed.want.session && feed.want.kind == PumpWant::Svooc && session.ready)
+        feed.voocHintAt = facts(now).usb.voocHintAt;
     feed.gaugeKnown = session.ready && has(PbmCapacity) && has(PbmVoltage) && has(PbmCurrent) &&
         has(PbmTemperature) && v[PbmVoltage] > 0 && v[PbmCapacity] >= 0 && v[PbmCapacity] <= 10000 &&
         v[PbmCurrent] != INT32_MIN;

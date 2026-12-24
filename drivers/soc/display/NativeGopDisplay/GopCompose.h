@@ -800,6 +800,16 @@ struct Pipeline {
   bool damage = false;      // native-gop-display-damage: a new frame's job takes its swap's dirty region
   bool afterOff = false;    // layer 0 was turned off since the last frame: the panel shows black, not the frame the region is about
 
+  // Drop the old sink without resetting serials that pending swaps wait on.
+  LayerState disconnect()
+  {
+    const auto old = layers;
+    layers = {};
+    refreshLeft = 0;
+    afterOff = true;
+    return old;
+  }
+
   void snapshot(Job &job) const
   {
     job.geometry = layers.geometry;
