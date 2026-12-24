@@ -58,6 +58,7 @@ struct Source {
     uint32_t apdo = 0;               // the PPS APDO for the pumps, 0 none
     uint16_t ppsMinMv = 0, ppsMaxMv = 0;   // its voltage range
     uint16_t ppsMa = 0;              // the source's limit: min(APDO current, USB property 36 when known, 5 A)
+    bool dataPort() const { return online && (computerPort || (listed && !dedicated)); }
 };
 
 // Linux sm8750 e8702034 sc8547a.c:95-103,2650-2656. Only a dedicated
@@ -65,7 +66,7 @@ struct Source {
 // The vendor PD notification is another hint, never a serial response.
 // PumpSession compares the original arrival time with its identification window.
 inline uint64_t voocRetryHint(const Source &s, int32_t fastType, uint64_t fastAt, uint64_t pdSvoocAt) {
-    if (!s.online || !s.pd || !s.listed || !s.dedicated || s.computerPort) return 0;
+    if (!s.online || !s.pd || !s.listed || !s.dedicated) return 0;
     if (fastType >= 0 && (fastType & 0x7f) >= 2 && fastAt > pdSvoocAt) return fastAt;
     return pdSvoocAt;
 }
@@ -94,7 +95,7 @@ inline Source classify(const Facts &f, uint32_t fixedMv) {
     const uint32_t type = f.usb.adapterType, real = f.usb.realKnown ? f.usb.realType : 0;
     s.hvdcp = s.online && ((type >= 0x80 && type <= 0x82) || (real >= 0x80 && real <= 0x82));
     s.dcp = s.online && type == 2 && !s.hvdcp;
-    s.dedicated = s.hvdcp || s.dcp;
+    s.dedicated = !s.computerPort && (s.hvdcp || s.dcp);
     // A PD source whose list could not be read (the firmware list publishes
     // as empty) is not known: an empty list is no evidence about 9 V.
     s.portKnown = f.port.known && !(s.pd && !f.port.pdos);
@@ -108,7 +109,7 @@ inline Source classify(const Facts &f, uint32_t fixedMv) {
     if (!s.pd || !f.port.pdos || f.port.pdos > 7 || !fixedPdo(f.port.pdo[0], 5000)) return s;
     s.listed = true;
     // A PD charger whose first object does not claim USB communication.
-    s.dedicated = s.online && !(f.port.pdo[0] & (1u << 26));
+    s.dedicated = s.online && !s.computerPort && !(f.port.pdo[0] & (1u << 26));
     for (unsigned i = 0; i < f.port.pdos; ++i)
         if (fixedPdo(f.port.pdo[i], fixedMv)) { s.fixedUA = (f.port.pdo[i] & 1023u) * 10000u; break; }
     // PPS APDO: bits 31:28 = 1100b; maximum and minimum voltage in 100 mV

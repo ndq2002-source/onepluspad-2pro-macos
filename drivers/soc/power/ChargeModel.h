@@ -424,8 +424,6 @@ private:
     void closed() {
         PumpRoute &r = supply.pump;
         r.closing = false;
-        // A SUPERVOOC session used its retry; a PPS session withdrawn for one keeps it.
-        if (r.kind == PumpWant::Svooc) r.reserved = false;
         if (supply.path == Supply::Pump || supply.path == Supply::Pps) supply.leave();
         supply.aiclDone = false;
     }
@@ -511,11 +509,11 @@ private:
         // A source that may be a charger gets one try per attachment, once
         // BC1.2 detection is over; no SVOOC answer, no second one.
         const bool guess = s.guess && !r.guessTried && now >= r.detectedAt + PumpRoute::guessMs;
-        // Once APSD names BrickID, try immediately. Keep the open probe
-        // eligible until it reports its result, even though it used its try.
-        const bool canClaimDpdm = !r.brickIdTried || (r.open && svooc);
-        const bool dedicated = r.evidence || (voocCandidate(f, now) &&
-            (s.dedicated || (canClaimDpdm && s.brickId) || guess));
+        // Once APSD names BrickID, try immediately. Keep an admitted probe or
+        // reservation eligible across transient non-contradictory port updates
+        // until it finishes or a data port is named.
+        const bool dedicated = r.evidence || (!s.dataPort() && voocCandidate(f, now) &&
+            (s.dedicated || (!r.brickIdTried && s.brickId) || guess || svoocAdmitted(now)));
         // Not measured is not hot: until a report saw the source online (3 s
         // at most) the connector gate says nothing.
         const bool reported = pumpWant.online && int32_t(st.seen - gateSeq) >= 0;
@@ -550,8 +548,8 @@ private:
             !r.voocHintUsedAt && !r.svooc.attempts;
         const bool hintRetry = freshHint && !r.evidence && !r.svooc.delivered && (!r.backoff || now >= r.retryAt);
         const bool switchable = stable || (firstHint && r.open && !svooc);
-        if (!canProbe || r.tail) r.reserved = false;
-        else if (switchable && !r.reserved && !r.closing && !(r.open && svooc) && st.ready && !r.blocked &&
+        if (!canProbe || r.tail || !st.ready || r.blocked || (r.reserved && now >= r.reserveUntil)) r.reserved = false;
+        else if (switchable && !r.reserved && !r.closing && !(r.open && svooc) &&
                  (firstHint ? r.svooc.takeNow(now)
                             : (r.once || r.evidence || r.svooc.delivered || hintRetry) &&
                                   r.svooc.take(now, r.stableSince))) {
@@ -619,12 +617,15 @@ private:
         else if (!r.pps.waiting) { r.pps.waiting = true; r.pps.waitSince = now; }
         pumpFirst = unmeasured || (allowed && !r.tail && canProbe && now < gateAt + PumpRoute::openMs &&
             supply.path == Supply::Base && !idle) || (r.pps.waiting && now < r.pps.waitSince + PumpRoute::openMs);
-        if (r.reserved && !idle && now < r.reserveUntil) return;
+        if (r.reserved && !idle) return;
         if (idle && allowed && !r.pps.reserved) { openSession(PumpWant::Svooc, f, s, now); return; }
-        r.reserved = false;
         if (r.pps.reserved && !ppsIdle && now < r.pps.reserveUntil) return;
         if (ppsIdle) { openSession(PumpWant::Pps, f, s, now); return; }
         r.pps.reserved = false;
+    }
+    bool svoocAdmitted(uint64_t now) const {
+        const PumpRoute &r = supply.pump;
+        return (r.open && r.kind == PumpWant::Svooc) || (r.reserved && now < r.reserveUntil);
     }
     // Oplus oplus_chg_vooc.c:2023-2065 gates PD switching on PD_SVOOC.
     // For a usable PPS source require a local hint before taking D+/D-.
@@ -633,8 +634,7 @@ private:
         return f.usb.voocHintAt > lastDetachAt && f.usb.voocHintAt <= now + f.usb.sleptMs;
     }
     bool voocCandidate(const Facts &f, uint64_t now) const {
-        const PumpRoute &r = supply.pump;
-        return !ppsApdo || (r.open && r.kind == PumpWant::Svooc) || validVoocHint(f, now);
+        return !ppsApdo || svoocAdmitted(now) || validVoocHint(f, now);
     }
     void openSession(PumpWant::Kind kind, const Facts &f, const Source &s, uint64_t now) {
         PumpRoute &r = supply.pump;
@@ -644,7 +644,7 @@ private:
         r.acked = r.resulted = false;
         if (kind == PumpWant::Svooc) {
             if (validVoocHint(f, now)) r.voocHintUsedAt = f.usb.voocHintAt;
-            r.once = r.svooc.restore = false;
+            r.reserved = r.once = r.svooc.restore = false;
             if (s.brickId) r.brickIdTried = true;
             if (!s.dedicated && !r.evidence) r.guessTried = true;
             supply.path = Supply::Pump;
@@ -781,7 +781,8 @@ private:
     // Why the pump is not in use, where it could be.
     void pumpReason(const Facts &f, const Source &s, uint64_t now) {
         const PumpRoute &r = supply.pump;
-        if (!online || !f.pump.ready || !(r.evidence || (voocCandidate(f, now) && (s.dedicated || s.brickId)))) return;
+        if (!online || !f.pump.ready || !(r.evidence || (!s.dataPort() && voocCandidate(f, now) &&
+            (s.dedicated || s.brickId || svoocAdmitted(now))))) return;
         Supply::Reason &why = supply.reason;
         if (supply.path == Supply::Pump) why = Supply::InUse;
         else if (r.tail) why = Supply::PumpDone;

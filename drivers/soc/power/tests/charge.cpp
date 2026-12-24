@@ -958,6 +958,257 @@ int main() {
         s.run(60000, 1000);
         assert(s.m.supply.path == Supply::Fixed9 && !s.m.supply.pump.reserved);
     }
+    { // Admitted SUPERVOOC reservations and open probes survive transient UCSI contract-change
+      // invalidation (!f.port.known or non-PD status) when routed through real voocRetryHint() at now >= 10000,
+      // and still fail closed on Source::dataPort(), reserveUntil expiry, cell gates, and pump faults/unreadiness.
+        { // classify(): computerPort (SDP/CDP) never marks a source dedicated, even with listed PD or HVDCP realType.
+            Sim sp; sp.f.usb.adapterType = 1; sp.f.port.pdo[0] &= ~(1u << 26);
+            const Source pdSdp = classify(sp.f, sp.m.fixedMv);
+            assert(pdSdp.computerPort && !pdSdp.dedicated && pdSdp.dataPort() && !voocRetryHint(pdSdp, 2, 20, 10));
+            Sim sh; sh.dcp(); sh.f.usb.adapterType = 1; sh.f.usb.realKnown = true; sh.f.usb.realType = 0x82;
+            const Source hvdcpSdp = classify(sh.f, sh.m.fixedMv);
+            assert(hvdcpSdp.computerPort && !hvdcpSdp.dedicated && hvdcpSdp.dataPort());
+            // An offline dedicated PD charger (listed && !online) is not a data port.
+            Sim so; so.f.usb.online = false; so.f.port.pdo[0] &= ~(1u << 26);
+            const Source offlinePd = classify(so.f, so.m.fixedMv);
+            assert(!offlinePd.online && offlinePd.listed && !offlinePd.dedicated && !offlinePd.dataPort());
+        }
+        auto hintStep = [](Sim &s, uint64_t pdSvoocAt, bool dropOnPdo5v = false) {
+            s.f.usb.voocHintAt = voocRetryHint(classify(s.f, s.m.fixedMv), -1, 0, pdSvoocAt);
+            const size_t before = s.log.size();
+            const bool wrote = s.step();
+            if (dropOnPdo5v && s.log.size() > before &&
+                s.log.back().lever == Pdo && s.log.back().value == Supply::defaultMv)
+                s.f.port.known = false;
+            return wrote;
+        };
+        auto hintTick = [&](Sim &s, uint64_t pdSvoocAt, uint64_t period = 1000, bool dropOnPdo5v = false) {
+            while (hintStep(s, pdSvoocAt, dropOnPdo5v)) {}
+            s.now += period;
+        };
+        auto hintRun = [&](Sim &s, uint64_t pdSvoocAt, uint64_t ms, uint64_t period = 1000, bool dropOnPdo5v = false) {
+            const uint64_t end = s.now + ms;
+            while (s.now < end) hintTick(s, pdSvoocAt, period, dropOnPdo5v);
+        };
+
+        // 1a. PPS -> SUPERVOOC with UCSI invalidation (f.port.known = false) on ppsRevert Pdo=5000,
+        // kept invalid across revert completion and open SVOOC handshake, then replug isolation.
+        Sim s; s.now = 10000; s.pps(5000); s.f.pump.ready = true;
+        hintRun(s, 0, 4000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && s.m.pumpWant.ppsEntered);
+        s.f.usb.vbusUV = 8400000; s.f.pump.delivering = true; hintTick(s, 0);
+        const uint64_t hint1 = s.now + s.f.usb.sleptMs;
+        hintTick(s, hint1);
+        assert(s.m.supply.pump.reserved && s.m.supply.pump.voocHintUsedAt == hint1);
+        assert(!s.m.pumpWant.session && s.m.supply.pump.closing);
+        s.f.pump.delivering = false;
+        // Close PPS and run ppsRevert with VBUS still high so Pdo=5000 drops f.port.known = false mid-revert.
+        hintTick(s, hint1, 1000, true);
+        assert(!s.f.port.known && s.f.usb.voocHintAt == 0);
+        assert(s.m.supply.ppsDirty && s.m.supply.pump.reserved && s.m.supply.reason == Supply::PumpBackoff);
+        // VBUS settles to 5 V while UCSI is still invalid: ppsRevert finishes and SVOOC opens without reopening PPS.
+        s.f.usb.vbusUV = 5000000;
+        hintTick(s, hint1);
+        assert(!s.m.supply.ppsDirty && s.m.supply.pump.reserved && !s.m.pumpWant.session);
+        hintTick(s, hint1);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc && !s.m.supply.pump.reserved);
+        // Open SVOOC probe stays open across further !f.port.known ticks before handshake responds.
+        hintRun(s, hint1, 2000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc && !s.m.supply.pump.evidence);
+        s.f.port.known = true; s.f.pump.responded = s.f.pump.delivering = true;
+        hintRun(s, hint1, 2000);
+        assert(s.m.supply.path == Supply::Pump && s.m.supply.pump.evidence);
+        // Unplug and replug ordinary PPS at now >= 10000 (stale hint1 < lastDetachAt): zero SVOOC probe.
+        s.f.pump.responded = s.f.pump.delivering = false;
+        s.f.usb.online = s.f.port.connected = false; s.f.usb.vbusUV = 0; hintRun(s, hint1, 6000);
+        s.f.usb.online = s.f.port.connected = true; s.f.usb.vbusUV = 5000000;
+        hintRun(s, hint1, 4000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Pps && s.m.pumpWant.ppsEntered &&
+               !s.m.supply.pump.evidence && !s.m.supply.pump.reserved);
+        // Fresh hint on new attachment switches cleanly across UCSI invalidation again.
+        s.f.usb.vbusUV = 8400000; s.f.pump.delivering = true; hintTick(s, hint1);
+        const uint64_t hint2 = s.now + s.f.usb.sleptMs;
+        hintTick(s, hint2);
+        s.f.pump.delivering = false; hintTick(s, hint2, 1000, true);
+        assert(!s.f.port.known && s.m.supply.pump.reserved);
+        s.f.usb.vbusUV = 5000000; hintRun(s, hint2, 2000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc && !s.m.supply.pump.reserved);
+
+        // 1b. Decline during !f.port.known returns straight to cached PPS and does not loop once UCSI commits.
+        Sim d; d.now = 10000; d.pps(5000); d.f.pump.ready = true;
+        hintRun(d, 0, 4000);
+        d.f.usb.vbusUV = 8400000; d.f.pump.delivering = true; hintTick(d, 0);
+        const uint64_t dh = d.now + d.f.usb.sleptMs;
+        hintTick(d, dh); d.f.pump.delivering = false;
+        hintTick(d, dh, 1000, true);
+        d.f.usb.vbusUV = 5000000; hintRun(d, dh, 2000);
+        assert(!d.f.port.known && d.m.pumpWant.session && d.m.pumpWant.kind == PumpWant::Svooc);
+        d.f.pump.end = PumpStatus::Declined; hintTick(d, dh); hintTick(d, dh);
+        assert(d.m.pumpWant.session && d.m.pumpWant.kind == PumpWant::Pps && !d.m.supply.pump.reserved);
+        d.f.port.known = true; d.f.pump.delivering = true;
+        hintRun(d, dh, 120000, 4000);
+        assert(d.m.pumpWant.session && d.m.pumpWant.kind == PumpWant::Pps && !d.m.supply.pump.reserved);
+
+        // 2. PPS -> SUPERVOOC with transient non-PD status (f.port.known = true, f.port.pd = false, adapterType = 17).
+        Sim np; np.now = 10000; np.pps(5000); np.f.pump.ready = true;
+        hintRun(np, 0, 4000);
+        np.f.usb.vbusUV = 8400000; np.f.pump.delivering = true; hintTick(np, 0);
+        const uint64_t nph = np.now + np.f.usb.sleptMs;
+        hintTick(np, nph); np.f.pump.delivering = false;
+        np.f.port.pd = false; np.f.port.pdos = 0; // adapterType stays 17 while UCSI momentarily shows non-PD
+        hintTick(np, nph);
+        assert(np.m.supply.pump.reserved);
+        np.f.usb.vbusUV = 5000000; hintRun(np, nph, 2000);
+        assert(np.m.pumpWant.session && np.m.pumpWant.kind == PumpWant::Svooc && !np.m.supply.pump.reserved);
+
+        // 3a. Fixed9 -> SUPERVOOC with UCSI invalidation on Pdo=5000 (late hint after PPS exhausted).
+        Sim fx; fx.now = 10000; fx.pps(5000); fx.f.pump.ready = true; fx.f.pump.exhausted = true;
+        fx.raise();
+        assert(fx.m.supply.path == Supply::Fixed9);
+        const uint64_t fxh = fx.now + fx.f.usb.sleptMs;
+        hintTick(fx, fxh, 1000, true);
+        assert(!fx.f.port.known && fx.m.supply.pump.reserved && fx.m.supply.path == Supply::Base);
+        fx.f.usb.vbusUV = 5000000; hintRun(fx, fxh, 2000);
+        assert(fx.m.pumpWant.session && fx.m.pumpWant.kind == PumpWant::Svooc && !fx.m.supply.pump.reserved);
+        fx.f.pump.end = PumpStatus::Declined; hintTick(fx, fxh);
+        fx.f.port.known = true; fx.f.usb.vbusUV = 9000000; hintRun(fx, fxh, 6000);
+        assert(fx.m.supply.path == Supply::Fixed9 && !fx.m.supply.pump.reserved);
+        hintRun(fx, fxh, 60000, 4000);
+        assert(fx.m.supply.path == Supply::Fixed9 && !fx.m.supply.pump.reserved);
+
+        // 3b. r.once hot-connector retry from Fixed9 with f.port.known = false during Pdo=5000.
+        Sim oc; oc.now = 10000; oc.f.pump.ready = true; oc.f.pump.blocked = true;
+        oc.raise();
+        assert(oc.m.supply.path == Supply::Fixed9 && oc.m.supply.pump.missing);
+        oc.f.pump.blocked = false; hintTick(oc, 0);
+        assert(oc.m.supply.pump.once);
+        hintRun(oc, 0, 32000, 1000, true);
+        assert(!oc.f.port.known && oc.m.supply.pump.reserved && oc.m.supply.path == Supply::Base);
+        oc.f.usb.vbusUV = 5000000; hintRun(oc, 0, 2000);
+        assert(oc.m.pumpWant.session && oc.m.pumpWant.kind == PumpWant::Svooc && !oc.m.supply.pump.reserved);
+
+        // 4a. Open guess (adapterType 0/5) stays open across Running ticks, withdraws on dataPort, never retries.
+        Sim g; g.now = 10000; g.dcp(); g.f.usb.adapterType = 0; g.f.pump.ready = true;
+        g.run(3000, 1000);
+        assert(g.m.pumpWant.session && g.m.pumpWant.kind == PumpWant::Svooc && g.m.supply.pump.guessTried);
+        g.f.usb.adapterType = 5; g.run(3000, 1000);
+        assert(g.m.pumpWant.session && g.m.pumpWant.kind == PumpWant::Svooc);
+        g.f.pump.end = PumpStatus::Declined; g.tick(1000); g.tick(1000);
+        assert(!g.m.pumpWant.session);
+        g.run(120000); assert(!g.m.pumpWant.session);
+        for (bool usbCommPd : {false, true}) {
+            Sim gw; gw.now = 10000; gw.dcp(); gw.f.usb.adapterType = 0; gw.f.pump.ready = true;
+            gw.run(3000, 1000);
+            assert(gw.m.pumpWant.session && gw.m.pumpWant.kind == PumpWant::Svooc);
+            if (usbCommPd) {
+                gw.f.port.pd = true; gw.f.port.pdos = 2;
+                gw.f.port.pdo[0] = fixed(5000, 3000) | (1u << 26); gw.f.port.pdo[1] = fixed(9000, 3000);
+            } else {
+                gw.f.usb.adapterType = 1;
+            }
+            gw.tick(1000);
+            assert(!gw.m.pumpWant.session);
+        }
+
+        // 4b. Open BrickID stays open across Running ticks & non-data-port shift, withdraws on dataPort,
+        // and still reports Supply::PumpDeclined after declining.
+        Sim b; b.now = 10000; b.brick(); b.f.usb.adapterType = 9;
+        b.tick(1000);
+        assert(b.m.pumpWant.session && b.m.pumpWant.kind == PumpWant::Svooc && b.m.supply.pump.brickIdTried);
+        b.f.usb.adapterType = 0; b.run(3000, 1000);
+        assert(b.m.pumpWant.session && b.m.pumpWant.kind == PumpWant::Svooc);
+        b.f.usb.adapterType = 9; b.tick(1000);
+        assert(b.m.pumpWant.session && b.m.pumpWant.kind == PumpWant::Svooc);
+        b.f.pump.end = PumpStatus::Declined; b.tick(1000); b.tick(1000);
+        assert(b.m.supply.pump.brickIdTried && b.m.supply.pump.backoff && !b.m.supply.pump.evidence &&
+               !b.m.pumpWant.session && b.m.supply.reason == Supply::PumpDeclined);
+        b.run(120000); assert(!b.m.pumpWant.session);
+        for (bool usbCommPd : {false, true}) {
+            Sim bw; bw.now = 10000; bw.brick(); bw.f.usb.adapterType = 9; bw.tick(1000);
+            assert(bw.m.pumpWant.session && bw.m.pumpWant.kind == PumpWant::Svooc);
+            if (usbCommPd) {
+                bw.f.port.pd = true; bw.f.port.pdos = 2;
+                bw.f.port.pdo[0] = fixed(5000, 3000) | (1u << 26); bw.f.port.pdo[1] = fixed(9000, 3000);
+            } else {
+                bw.f.usb.adapterType = 1;
+            }
+            bw.tick(1000);
+            assert(!bw.m.pumpWant.session);
+        }
+
+        // 5a. r.reserveUntil expiry clears r.reserved even while supply.ppsDirty == true or VBUS stuck at 9 V.
+        {
+            Sim ep; ep.now = 10000; ep.pps(5000); ep.f.pump.ready = true;
+            hintRun(ep, 0, 4000);
+            ep.f.usb.vbusUV = 8400000; ep.f.pump.delivering = true; hintTick(ep, 0);
+            const uint64_t h = ep.now + ep.f.usb.sleptMs;
+            hintTick(ep, h); ep.f.pump.delivering = false;
+            hintTick(ep, h, 1000, true);
+            assert(ep.m.supply.ppsDirty && ep.m.supply.pump.reserved);
+            // UCSI commits before reserveMs expires: canProbe stays true, so reserveUntil itself must expire r.reserved.
+            ep.f.port.known = true;
+            ep.now = ep.m.supply.pump.reserveUntil;
+            hintTick(ep, h);
+            assert(!ep.m.supply.pump.reserved);
+        }
+        {
+            Sim ef; ef.now = 10000; ef.pps(5000); ef.f.pump.ready = true; ef.f.pump.exhausted = true;
+            ef.raise();
+            const uint64_t h = ef.now + ef.f.usb.sleptMs;
+            hintTick(ef, h, 1000, true);
+            assert(ef.m.supply.pump.reserved && ef.f.usb.vbusUV == 9000000);
+            ef.f.port.known = true;
+            ef.now = ef.m.supply.pump.reserveUntil;
+            hintTick(ef, h);
+            assert(!ef.m.supply.pump.reserved);
+        }
+
+        // 5b/5c/5d. Fail-closed checks during r.reserved and r.open && svooc (!r.evidence):
+        // SDP (with f.port.pd true and false), USB-comm PD (bit 26), held, stop, st.blocked, !st.ready, r.blocked.
+        enum FailCase { SdpWithPd, SdpNoPd, UsbCommPd, Held, Stop, HotConnector, NotReady, Faulted };
+        for (bool openCase : {false, true}) {
+            for (FailCase fc : {SdpWithPd, SdpNoPd, UsbCommPd, Held, Stop, HotConnector, NotReady, Faulted}) {
+                Sim fcSim; fcSim.now = 10000; fcSim.pps(5000); fcSim.f.pump.ready = true;
+                if (openCase) {
+                    const uint64_t h = fcSim.now + fcSim.f.usb.sleptMs;
+                    hintTick(fcSim, h);
+                    assert(fcSim.m.pumpWant.session && fcSim.m.pumpWant.kind == PumpWant::Svooc &&
+                           !fcSim.m.supply.pump.evidence);
+                    switch (fc) {
+                    case SdpWithPd: fcSim.f.usb.adapterType = 1; break;
+                    case SdpNoPd: fcSim.f.usb.adapterType = 1; fcSim.f.port.pd = false; fcSim.f.port.pdos = 0; break;
+                    case UsbCommPd: fcSim.f.port.pdo[0] |= 1u << 26; break;
+                    case Held: fcSim.f.limit = 55; fcSim.f.battery.capacity = 5500; break;
+                    case Stop: fcSim.f.stop = true; break;
+                    case HotConnector: fcSim.f.pump.blocked = true; break;
+                    case NotReady: fcSim.f.pump.ready = false; break;
+                    case Faulted: fcSim.f.pump.faulted = true; break;
+                    }
+                    hintTick(fcSim, h);
+                    assert(!fcSim.m.pumpWant.session && !fcSim.m.supply.pump.reserved);
+                } else {
+                    hintRun(fcSim, 0, 4000);
+                    fcSim.f.usb.vbusUV = 8400000; fcSim.f.pump.delivering = true; hintTick(fcSim, 0);
+                    const uint64_t h = fcSim.now + fcSim.f.usb.sleptMs;
+                    hintTick(fcSim, h); fcSim.f.pump.delivering = false;
+                    hintTick(fcSim, h); // PPS closed, ppsRevert running with f.port.known = true, VBUS still 8.4 V
+                    assert(fcSim.m.supply.ppsDirty && fcSim.m.supply.pump.reserved);
+                    switch (fc) {
+                    case SdpWithPd: fcSim.f.usb.adapterType = 1; break;
+                    case SdpNoPd: fcSim.f.usb.adapterType = 1; fcSim.f.port.pd = false; fcSim.f.port.pdos = 0; break;
+                    case UsbCommPd: fcSim.f.port.pdo[0] |= 1u << 26; break;
+                    case Held: fcSim.f.limit = 55; fcSim.f.battery.capacity = 5500; break;
+                    case Stop: fcSim.f.stop = true; break;
+                    case HotConnector: fcSim.f.pump.blocked = true; break;
+                    case NotReady: fcSim.f.pump.ready = false; break;
+                    case Faulted: fcSim.f.pump.faulted = true; break;
+                    }
+                    hintTick(fcSim, h);
+                    assert(!fcSim.m.supply.pump.reserved);
+                }
+            }
+        }
+    }
     { // From 21 to 35 C every SOC (56-100%) starts on little_cool_high_soc20 so
       // cell voltage selects the step; below 21 C and from 35 C up the stock SOC rows stay.
         assert(envelope::entry(66, 250, 4000)->ma == 7300);
